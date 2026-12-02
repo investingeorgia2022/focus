@@ -239,14 +239,56 @@ function TrialStatusBanner({ onUpgrade }: { onUpgrade: () => void }) {
   );
 }
 
+function RoleBoundaryGate({
+  title,
+  description,
+  ctaLabel,
+  onAction,
+}: {
+  title: string;
+  description: string;
+  ctaLabel: string;
+  onAction: () => void;
+}) {
+  return (
+    <div className="mx-auto max-w-2xl px-4 py-16 sm:px-6 lg:px-8">
+      <div className="luxury-card-gold rounded-2xl p-7 text-center sm:p-10">
+        <div className="orb-gold-luxury mx-auto flex h-14 w-14 items-center justify-center rounded-2xl">
+          <Lock className="h-7 w-7" aria-hidden="true" />
+        </div>
+        <h1 className="font-display mt-5 text-2xl font-bold tracking-tight text-slate-950 dark:text-[#FFFFFF]">
+          {title}
+        </h1>
+        <p className="mx-auto mt-3 max-w-lg text-sm leading-relaxed text-slate-600 dark:text-[#A3A3A3]">
+          {description}
+        </p>
+        <div className="mt-7 flex justify-center">
+          <button
+            type="button"
+            onClick={onAction}
+            className="btn-gold-luxury inline-flex min-h-[44px] items-center gap-2 rounded-xl px-6 py-2.5 text-sm"
+          >
+            <span>{ctaLabel}</span>
+            <ArrowRight className="h-4 w-4 rtl:rotate-180" aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function FocusApplication() {
+  const { locale } = useI18n();
   const { route, navigateTo } = useBrowserRouter();
   const {
     isAuthenticated,
     loading,
+    workspace,
     publicBootstrap,
     orgAccessBlocked,
     subscriptionSummary,
+    hasAdminPermission,
+    hasGranularPermission,
     signOut,
     openAuthModal,
     setRequestedAdminTab,
@@ -254,11 +296,199 @@ function FocusApplication() {
   const activeSection = getActivePlatformSection(route);
   const allowPublicSection =
     route.section === 'overview' || route.section === 'pricing';
+  const role = workspace?.currentUser.role;
+  const isPlatformOwner = role === 'platform:platform_admin';
+  const hasDelegatedAdmin =
+    hasAdminPermission('manage_users') ||
+    hasAdminPermission('manage_teams') ||
+    hasAdminPermission('manage_rewards') ||
+    hasAdminPermission('manage_redemptions') ||
+    hasAdminPermission('manage_settings') ||
+    hasAdminPermission('view_analytics') ||
+    hasAdminPermission('view_audit') ||
+    hasGranularPermission('users:invite') ||
+    hasGranularPermission('users:assign_roles') ||
+    Boolean(workspace?.currentUser.customPermissions?.delegation?.canGenerateEmployeeCodes) ||
+    Boolean(workspace?.currentUser.customPermissions?.delegation?.canPromoteToManager) ||
+    Boolean(workspace?.currentUser.customPermissions?.delegation?.canAssignPermissions);
+  const canAccessOrgAdmin =
+    !isPlatformOwner &&
+    (role === 'work:owner' ||
+      role === 'school:admin' ||
+      role === 'work:admin' ||
+      role === 'work:branch_admin' ||
+      role === 'work:manager' ||
+      (role === 'work:employee' && hasDelegatedAdmin));
+
+  const isCustomerOperationalRoute =
+    route.section === 'focus' ||
+    route.section === 'activity' ||
+    route.section === 'tasks' ||
+    route.section === 'rewards' ||
+    route.section === 'teams' ||
+    route.section === 'teacher' ||
+    route.section === 'loyalty' ||
+    route.section === 'admin' ||
+    route.section === 'work';
+
   const showTrialBanner =
     isAuthenticated &&
+    !isPlatformOwner &&
     Boolean(subscriptionSummary?.isTrial) &&
     route.section !== 'overview' &&
     route.section !== 'pricing';
+
+  const renderAuthorizedSection = () => {
+    if (route.section === 'overview') {
+      return <LandingOverview onSelectProduct={(section) => navigateTo(section)} />;
+    }
+    if (route.section === 'pricing') {
+      return <PricingView />;
+    }
+    if (route.section === 'not_found') {
+      return (
+        <NotFoundView
+          pathname={route.pathname}
+          onReturnOverview={() => navigateTo(isPlatformOwner ? 'super-admin' : 'overview')}
+        />
+      );
+    }
+
+    // Strict Platform Owner Privacy Wall: Platform Owner stays strictly in private platform governance
+    if (isPlatformOwner) {
+      if (route.section === 'super-admin' || route.section === 'home') {
+        return <SuperAdminView onNavigate={(section) => navigateTo(section)} />;
+      }
+      if (route.section === 'subscriptions') {
+        return <SubscriptionManagementView />;
+      }
+      if (route.section === 'profile') {
+        return <ProfileView onNavigate={(section) => navigateTo(section)} />;
+      }
+      if (isCustomerOperationalRoute) {
+        return (
+          <RoleBoundaryGate
+            title={
+              locale === 'he'
+                ? 'חומת הפרטיות של בעל הפלטפורמה'
+                : locale === 'ka'
+                ? 'პლატფორმის მფლობელის კონფიდენციალურობის ზღვარი'
+                : 'Platform Privacy Boundary'
+            }
+            description={
+              locale === 'he'
+                ? 'גישת בעל הפלטפורמה מוגבלת לניהול מסחרי, מנויים, פיננסים וביקורת בלבד. נתוני עובדים, מיקום GPS, מפגשי מיקוד ואנליטיקה פנימית של לקוחות חסומים ברמת השרת.'
+                : locale === 'ka'
+                ? 'პლატფორმის მფლობელის წვდომა შემოიფარგლება მხოლოდ კომერციული მართვით, გამოწერებით, ფინანსებითა და აუდიტით. თანამშრომლების შიდა მონაცემები დაბლოკილია.'
+                : 'Root Platform Owner access is restricted strictly to commercial organizations, subscriptions, global financials, and platform governance. Customer employee dashboards, focus histories, GPS data, and internal analytics are blocked at the API boundary.'
+            }
+            ctaLabel={
+              locale === 'he'
+                ? 'חזור ללוח בעל הפלטפורמה'
+                : locale === 'ka'
+                ? 'პლატფორმის კონსოლზე დაბრუნება'
+                : 'Return to Platform Owner Console'
+            }
+            onAction={() => navigateTo('super-admin')}
+          />
+        );
+      }
+    }
+
+    // Strict non-Platform Owner guard on platform-level routes
+    if (route.section === 'super-admin' || route.section === 'subscriptions') {
+      return (
+        <RoleBoundaryGate
+          title={
+            locale === 'he'
+              ? 'נדרשת גישת בעל פלטפורמה ראשי'
+              : locale === 'ka'
+              ? 'საჭიროა პლატფორმის მთავარი მფლობელის წვდომა'
+              : 'Root Platform Owner Access Required'
+          }
+          description={
+            locale === 'he'
+              ? 'אזור הניהול הגלובלי והפיננסים של הפלטפורמה שמור אך ורק לבעל הפלטפורמה הראשי.'
+              : locale === 'ka'
+              ? 'გლობალური პლატფორმის მართვა და ფინანსური ანგარიშგება ხელმისაწვდომია მხოლოდ პლატფორმის მთავარი მფლობელისთვის.'
+              : 'Global platform governance, subscriptions, and financial reporting are restricted exclusively to the authorized Root Platform Owner.'
+          }
+          ctaLabel={
+            locale === 'he'
+              ? 'חזור לסביבת העבודה שלי'
+              : locale === 'ka'
+              ? 'ჩემს სამუშაო სივრცეში დაბრუნება'
+              : 'Return to My Workspace'
+          }
+          onAction={() => navigateTo(canAccessOrgAdmin ? 'admin' : 'home')}
+        />
+      );
+    }
+
+    // Strict Employee guard on organization management route
+    if (route.section === 'admin' && !canAccessOrgAdmin) {
+      return (
+        <RoleBoundaryGate
+          title={
+            locale === 'he'
+              ? 'גישה לניהול הארגון חסומה'
+              : locale === 'ka'
+              ? 'ორგანიზაციის მართვაზე წვდომა შეზღუდულია'
+              : 'Organization Management Restricted'
+          }
+          description={
+            locale === 'he'
+              ? 'לוח ניהול הארגון זמין לבעל העסק, מנהלי הארגון או עובדים עם הרשאות מואצלות בלבד.'
+              : locale === 'ka'
+              ? 'მართვის პანელი ხელმისაწვდომია მხოლოდ ბიზნესის მფლობელისთვის, მენეჯერებისთვის ან დელეგირებული უფლებების მქონე წევრებისთვის.'
+              : 'The Organization Admin Portal is available only to Business Owners, Business Managers, or members with explicitly delegated permissions.'
+          }
+          ctaLabel={
+            locale === 'he'
+              ? 'חזור ללוח העובד'
+              : locale === 'ka'
+              ? 'მთავარ პანელზე დაბრუნება'
+              : 'Return to Employee Dashboard'
+          }
+          onAction={() => navigateTo('home')}
+        />
+      );
+    }
+
+    return (
+      <>
+        {route.section === 'home' && (
+          <HomeDashboardView onNavigate={(section) => navigateTo(section)} />
+        )}
+        {route.section === 'focus' && (
+          <FocusSessionView onNavigate={(section) => navigateTo(section)} />
+        )}
+        {(route.section === 'activity' || route.section === 'tasks') && (
+          <ActivityView onNavigate={(section) => navigateTo(section)} />
+        )}
+        {route.section === 'rewards' && (
+          <RewardsStoreView onNavigate={(section) => navigateTo(section)} />
+        )}
+        {route.section === 'profile' && (
+          <ProfileView onNavigate={(section) => navigateTo(section)} />
+        )}
+        {(route.section === 'teams' || route.section === 'teacher') && (
+          <TeacherDashboardView />
+        )}
+        {route.section === 'loyalty' && (
+          <CustomerLoyaltyView onNavigate={(section) => navigateTo(section)} />
+        )}
+        {route.section === 'admin' && <AdminControlCenterView />}
+        {route.section === 'work' && (
+          <WorkModule
+            activePage={route.page}
+            onSelectPage={(page) => navigateTo('work', page)}
+            onNavigatePlatform={(section) => navigateTo(section)}
+          />
+        )}
+      </>
+    );
+  };
 
   return (
     <>
@@ -291,51 +521,7 @@ function FocusApplication() {
             onReturnOverview={() => navigateTo('overview')}
           />
         ) : (
-          <>
-            {route.section === 'overview' && (
-              <LandingOverview onSelectProduct={(section) => navigateTo(section)} />
-            )}
-            {route.section === 'home' && (
-              <HomeDashboardView onNavigate={(section) => navigateTo(section)} />
-            )}
-            {route.section === 'focus' && (
-              <FocusSessionView onNavigate={(section) => navigateTo(section)} />
-            )}
-            {(route.section === 'activity' || route.section === 'tasks') && (
-              <ActivityView onNavigate={(section) => navigateTo(section)} />
-            )}
-            {route.section === 'rewards' && (
-              <RewardsStoreView onNavigate={(section) => navigateTo(section)} />
-            )}
-            {route.section === 'profile' && (
-              <ProfileView onNavigate={(section) => navigateTo(section)} />
-            )}
-            {(route.section === 'teams' || route.section === 'teacher') && (
-              <TeacherDashboardView />
-            )}
-            {route.section === 'loyalty' && (
-              <CustomerLoyaltyView onNavigate={(section) => navigateTo(section)} />
-            )}
-            {route.section === 'admin' && <AdminControlCenterView />}
-            {route.section === 'super-admin' && (
-              <SuperAdminView onNavigate={(section) => navigateTo(section)} />
-            )}
-            {route.section === 'subscriptions' && <SubscriptionManagementView />}
-            {route.section === 'pricing' && <PricingView />}
-            {route.section === 'work' && (
-              <WorkModule
-                activePage={route.page}
-                onSelectPage={(page) => navigateTo('work', page)}
-                onNavigatePlatform={(section) => navigateTo(section)}
-              />
-            )}
-            {route.section === 'not_found' && (
-              <NotFoundView
-                pathname={route.pathname}
-                onReturnOverview={() => navigateTo('overview')}
-              />
-            )}
-          </>
+          renderAuthorizedSection()
         )}
       </PlatformShell>
       <AuthPortalModal onNavigate={(section) => navigateTo(section)} />

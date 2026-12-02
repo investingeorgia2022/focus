@@ -1,18 +1,28 @@
 import 'dotenv/config';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
+import http from 'node:http';
 import path from 'node:path';
 import {
   assertAuthConfiguration,
   isDevPreviewAuthEnabled,
   verifyAuthToken,
 } from './src/server/authCrypto.ts';
+import { getEmailServiceStatus, type EmailDeliveryResult, type TransactionalEmailType } from './src/server/emailService.ts';
 import { ApiHttpError, FocusBackendService } from './src/server/focusBackend.ts';
+import { startMaintenanceJobs, structuredLog } from './src/server/opsInfrastructure.ts';
+import {
+  getPaymentGatewayStatus,
+  normalizeVerifiedWebhookEvent,
+  verifyPaymentWebhookSignature,
+  type PaymentProviderId,
+} from './src/server/paymentGateway.ts';
 import { createJsonFileDatabase } from './src/server/persistentStore.ts';
 import { createInitialFocusDatabase } from './src/server/seedData.ts';
 import type { AppRole } from './src/server/types.ts';
 
 interface AuthedRequest extends Request {
+  rawBody?: Buffer;
   auth?: {
     sid: string;
     userId: string;
@@ -22,10 +32,8 @@ interface AuthedRequest extends Request {
 }
 
 function getClientIp(req: Request): string {
-  const fwd = req.headers['x-forwarded-for'];
-  if (typeof fwd === 'string' && fwd.trim()) {
-    return fwd.split(',')[0]!.trim();
-  }
+  // Rely on Express req.ip (which honors `trust proxy = 1`) rather than raw
+  // client-spoofable X-Forwarded-For[0] to prevent rate-limit bypasses.
   return req.ip || req.socket.remoteAddress || 'unknown';
 }
 
@@ -73,18 +81,36 @@ function extractHostFromHeaderUrl(rawUrl: string | undefined): string | null {
   }
 }
 
-export function createFocusApp(customDbPath?: string) {
+export function createFocusApp(
+  customDbPath?: string,
+  options?: {
+    emailDispatcher?: (params: {
+      to: string;
+      type: TransactionalEmailType;
+      variables: Record<string, string>;
+    }) => Promise<EmailDeliveryResult>;
+  }
+) {
   assertAuthConfiguration();
 
   const dbPath =
     customDbPath ?? path.resolve(process.cwd(), 'data', 'focus-rewards-db.json');
   const db = createJsonFileDatabase(dbPath, createInitialFocusDatabase);
-  const service = new FocusBackendService(db);
+  const service = new FocusBackendService(db, { emailDispatcher: options?.emailDispatcher });
 
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '6mb' }));
+  app.use(
+    express.json({
+      limit: '6mb',
+      verify: (req, _res, buf) => {
+        (req as AuthedRequest).rawBody = Buffer.from(buf);
+      },
+    })
+  );
+  app.locals.focusService = service;
+  app.locals.focusDb = db;
 
   const isHttpsRequest = (req: Request): boolean => {
     const proto = req.headers['x-forwarded-proto'];
@@ -141,9 +167,14 @@ export function createFocusApp(customDbPath?: string) {
   };
 
   // Strict CSRF / Origin validation on state-changing /api/* requests
+  // (Server-to-server signed billing webhooks are verified via raw-body HMAC signatures instead)
   app.use('/api', (req: Request, res: Response, next: NextFunction) => {
     const method = req.method.toUpperCase();
     if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+      next();
+      return;
+    }
+    if (req.path.startsWith('/billing/webhooks/')) {
       next();
       return;
     }
@@ -208,14 +239,32 @@ export function createFocusApp(customDbPath?: string) {
     message: 'Too many invitation requests. Please try again later.',
   });
 
-  const setSessionCookie = (req: Request, res: Response, token: string) => {
+  const setSessionCookie = (
+    req: Request,
+    res: Response,
+    token: string,
+    options?: { rememberMe?: boolean; maxAgeSeconds?: number }
+  ) => {
     const secureAttrs = isHttpsRequest(req)
       ? 'SameSite=None; Secure; Partitioned'
       : 'SameSite=Lax';
-    res.setHeader(
-      'Set-Cookie',
-      `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; HttpOnly; Path=/; Max-Age=${7 * 86400}; ${secureAttrs}`
-    );
+    const parts = [
+      `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+      'HttpOnly',
+      'Path=/',
+    ];
+    if (options?.rememberMe === true) {
+      const maxAge = Math.max(60, Math.round(options.maxAgeSeconds ?? 14 * 86400));
+      parts.push(`Max-Age=${maxAge}`);
+    } else if (options?.rememberMe === false) {
+      // Non-persistent browser session cookie (expires on browser close and bounded server-side to 8h)
+    } else if (typeof options?.maxAgeSeconds === 'number' && options.maxAgeSeconds > 0) {
+      parts.push(`Max-Age=${Math.round(options.maxAgeSeconds)}`);
+    } else {
+      parts.push(`Max-Age=${8 * 3600}`);
+    }
+    parts.push(secureAttrs);
+    res.setHeader('Set-Cookie', parts.join('; '));
   };
 
   const clearSessionCookie = (req: Request, res: Response) => {
@@ -264,9 +313,40 @@ export function createFocusApp(customDbPath?: string) {
     }
   };
 
-  // Health & Public Bootstrap
+  // Health, Readiness & Public Bootstrap
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({ ok: true, service: 'focus-rewards-api', timestamp: new Date().toISOString() });
+  });
+
+  app.get('/api/health/ready', (_req: Request, res: Response) => {
+    try {
+      const state = db.read();
+      const paymentStatus = getPaymentGatewayStatus();
+      const emailStatus = getEmailServiceStatus();
+      res.json({
+        ok: true,
+        service: 'focus-rewards-api',
+        timestamp: new Date().toISOString(),
+        uptimeSeconds: Math.round(process.uptime()),
+        storage: {
+          engine: process.env.DATABASE_URL?.trim() ? 'json_with_pg_migration_ready' : 'json_file_store',
+          revision: db.getRevision(),
+          organizationsCount: state.organizations.length,
+        },
+        integrations: {
+          paymentGatewayConfigured: paymentStatus.configured,
+          paymentProvider: paymentStatus.activeProvider,
+          emailProviderConfigured: emailStatus.configured,
+          emailProvider: emailStatus.provider,
+        },
+      });
+    } catch {
+      res.status(503).json({
+        ok: false,
+        error: 'SERVICE_UNAVAILABLE',
+        message: 'Persistence layer is not ready.',
+      });
+    }
   });
 
   app.get('/api/bootstrap/public', (req: Request, res: Response) => {
@@ -280,7 +360,7 @@ export function createFocusApp(customDbPath?: string) {
   });
 
   // Authentication Routes
-  app.get('/api/auth/session', (req: Request, res: Response) => {
+  app.get('/api/auth/session', async (req: Request, res: Response) => {
     const token = extractRequestToken(req);
     if (!token) {
       res.json({ session: null });
@@ -289,18 +369,29 @@ export function createFocusApp(customDbPath?: string) {
     const payload = verifyAuthToken(token);
     if (!payload) {
       clearSessionCookie(req, res);
-      res.json({ session: null });
+      res.json({ session: null, expiredReason: 'SESSION_EXPIRED' });
       return;
     }
     try {
-      service.assertSessionPermitted(payload.userId, payload.sid, { allowBillingRecovery: true });
-      const workspace = service.getWorkspaceForUser(payload.userId, undefined, {
-        allowBillingRecovery: true,
+      const restored = await service.restoreAndRenewSession(payload.userId, payload.sid, token);
+      if (restored.renewed) {
+        setSessionCookie(req, res, restored.token, {
+          rememberMe: restored.rememberMe,
+          maxAgeSeconds: restored.cookieMaxAgeSeconds,
+        });
+      }
+      res.json({
+        session: {
+          token: restored.token,
+          workspace: restored.workspace,
+          rememberMe: restored.rememberMe,
+          expiresAt: restored.expiresAt,
+        },
       });
-      res.json({ session: { token, workspace } });
-    } catch {
+    } catch (err) {
       clearSessionCookie(req, res);
-      res.json({ session: null });
+      const expiredReason = err instanceof ApiHttpError ? err.code : 'SESSION_EXPIRED';
+      res.json({ session: null, expiredReason });
     }
   });
 
@@ -315,6 +406,16 @@ export function createFocusApp(customDbPath?: string) {
       }
       clearSessionCookie(req, res);
       res.json({ ok: true });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/auth/logout-all', requireAuth, async (req: AuthedRequest, res: Response, next: NextFunction) => {
+    try {
+      const result = await service.logoutAllSessions(req.auth!.userId);
+      clearSessionCookie(req, res);
+      res.json({ ok: true, ...result });
     } catch (err) {
       next(err);
     }
@@ -337,9 +438,134 @@ export function createFocusApp(customDbPath?: string) {
 
   app.post('/api/auth/login', authRateLimiter, async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const result = await service.login(String(req.body?.email ?? ''), String(req.body?.password ?? ''));
-      setSessionCookie(req, res, result.token);
+      const result = await service.login(
+        String(req.body?.email ?? ''),
+        String(req.body?.password ?? ''),
+        {
+          totpCode: typeof req.body?.totpCode === 'string' ? req.body.totpCode : undefined,
+          recoveryCode:
+            typeof req.body?.recoveryCode === 'string' ? req.body.recoveryCode : undefined,
+          rememberMe: Boolean(req.body?.rememberMe),
+        }
+      );
+      setSessionCookie(req, res, result.token, {
+        rememberMe: result.rememberMe,
+        maxAgeSeconds: result.cookieMaxAgeSeconds,
+      });
+      res.json({
+        token: result.token,
+        workspace: result.workspace,
+        rememberMe: result.rememberMe,
+        expiresAt: result.expiresAt,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // RFC 6238 TOTP MFA Enrollment & Management
+  app.post('/api/auth/mfa/setup', requireAuth, authRateLimiter, async (req: AuthedRequest, res: Response, next: NextFunction) => {
+    try {
+      const result = await service.beginMfaSetup(req.auth!.userId);
       res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/auth/mfa/confirm', requireAuth, authRateLimiter, async (req: AuthedRequest, res: Response, next: NextFunction) => {
+    try {
+      const result = await service.confirmMfaSetup(
+        req.auth!.userId,
+        req.auth!.sid,
+        String(req.body?.totpCode ?? '')
+      );
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/auth/mfa/disable', requireAuth, authRateLimiter, async (req: AuthedRequest, res: Response, next: NextFunction) => {
+    try {
+      const result = await service.disableMfa(
+        req.auth!.userId,
+        String(req.body?.password ?? ''),
+        String(req.body?.code ?? req.body?.totpCode ?? '')
+      );
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Email Verification Lifecycle
+  app.post('/api/auth/email-verification/request', requireAuth, recoveryRateLimiter, async (req: AuthedRequest, res: Response, next: NextFunction) => {
+    try {
+      const result = await service.requestEmailVerification(req.auth!.userId);
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/auth/email-verification/verify', recoveryRateLimiter, async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const result = await service.verifyEmailToken(String(req.body?.token ?? ''));
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Verified Payment Gateway Webhooks (Stripe, Paddle, Tranzila)
+  const webhookRateLimiter = createRateLimiter({
+    windowMs: 60 * 1000,
+    maxRequests: 120,
+    errorCode: 'WEBHOOK_RATE_LIMITED',
+    message: 'Too many webhook requests.',
+  });
+
+  app.post('/api/billing/webhooks/:provider', webhookRateLimiter, async (req: AuthedRequest, res: Response, next: NextFunction) => {
+    try {
+      const rawProvider = String(req.params.provider ?? '').toLowerCase();
+      if (rawProvider !== 'stripe' && rawProvider !== 'paddle' && rawProvider !== 'tranzila') {
+        throw new ApiHttpError(400, 'UNSUPPORTED_PAYMENT_PROVIDER', 'Unsupported payment webhook provider.');
+      }
+      const provider: PaymentProviderId = rawProvider;
+      const rawBody = req.rawBody ?? Buffer.from(JSON.stringify(req.body ?? {}), 'utf8');
+      const sigCheck = verifyPaymentWebhookSignature({
+        provider,
+        rawBody,
+        headers: req.headers,
+      });
+      if (!sigCheck.valid) {
+        structuredLog('warn', 'billing_webhook_signature_rejected', {
+          provider,
+          reason: sigCheck.reason,
+        });
+        throw new ApiHttpError(
+          401,
+          'INVALID_WEBHOOK_SIGNATURE',
+          sigCheck.reason ?? 'Webhook signature verification failed.'
+        );
+      }
+
+      const parsedBody =
+        req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      let event;
+      try {
+        event = normalizeVerifiedWebhookEvent(provider, rawBody, parsedBody);
+      } catch (parseErr) {
+        throw new ApiHttpError(
+          400,
+          'INVALID_WEBHOOK_PAYLOAD',
+          parseErr instanceof Error ? parseErr.message : 'Invalid webhook payload.'
+        );
+      }
+
+      const result = await service.processVerifiedPaymentWebhook(event);
+      res.status(result.duplicate ? 200 : 201).json(result);
     } catch (err) {
       next(err);
     }
@@ -926,6 +1152,75 @@ export function createFocusApp(customDbPath?: string) {
     }
   });
 
+  app.post('/api/admin/store/items/:id/owner-approval', requireAuth, async (req: AuthedRequest, res: Response, next: NextFunction) => {
+    try {
+      const orgId = typeof req.body?.orgId === 'string' ? req.body.orgId : undefined;
+      const workspace = await service.setBenefitOwnerApproval(
+        req.auth!.userId,
+        String(req.params.id),
+        Boolean(req.body?.approved),
+        orgId
+      );
+      res.json(workspace);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/admin/reward-categories', requireAuth, (req: AuthedRequest, res: Response, next: NextFunction) => {
+    try {
+      const orgId = typeof req.query.orgId === 'string' ? req.query.orgId : undefined;
+      res.json({ categories: service.listRewardCategories(req.auth!.userId, orgId) });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/admin/reward-categories', requireAuth, async (req: AuthedRequest, res: Response, next: NextFunction) => {
+    try {
+      const workspace = await service.createRewardCategory(req.auth!.userId, req.body ?? {});
+      res.status(201).json(workspace);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.patch('/api/admin/reward-categories/:id', requireAuth, async (req: AuthedRequest, res: Response, next: NextFunction) => {
+    try {
+      const workspace = await service.updateRewardCategory(
+        req.auth!.userId,
+        String(req.params.id),
+        req.body ?? {}
+      );
+      res.json(workspace);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.delete('/api/admin/reward-categories/:id', requireAuth, async (req: AuthedRequest, res: Response, next: NextFunction) => {
+    try {
+      const orgId = typeof req.query.orgId === 'string' ? req.query.orgId : undefined;
+      const workspace = await service.deleteRewardCategory(
+        req.auth!.userId,
+        String(req.params.id),
+        orgId
+      );
+      res.json(workspace);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/admin/benefits-analytics', requireAuth, (req: AuthedRequest, res: Response, next: NextFunction) => {
+    try {
+      const orgId = typeof req.query.orgId === 'string' ? req.query.orgId : undefined;
+      res.json(service.getBenefitsAnalytics(req.auth!.userId, orgId));
+    } catch (err) {
+      next(err);
+    }
+  });
+
   app.patch('/api/admin/redemptions/:id', requireAuth, async (req: AuthedRequest, res: Response, next: NextFunction) => {
     try {
       const action = req.body?.status;
@@ -1412,6 +1707,100 @@ export function createFocusApp(customDbPath?: string) {
     }
   });
 
+  app.get('/api/platform/financials', requireAuth, (req: AuthedRequest, res: Response, next: NextFunction) => {
+    try {
+      res.json(service.getGlobalFinancialDashboard(req.auth!.userId));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/platform/organizations', requireAuth, async (req: AuthedRequest, res: Response, next: NextFunction) => {
+    try {
+      const result = await service.createPlatformOrganization(
+        req.auth!.userId,
+        req.body ?? {},
+        req.auth!.sid
+      );
+      res.status(201).json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.patch('/api/platform/organizations/:orgId', requireAuth, async (req: AuthedRequest, res: Response, next: NextFunction) => {
+    try {
+      const result = await service.updatePlatformOrganizationCommercial(
+        req.auth!.userId,
+        String(req.params.orgId),
+        req.body ?? {},
+        req.auth!.sid
+      );
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/platform/business-owners', requireAuth, (req: AuthedRequest, res: Response, next: NextFunction) => {
+    try {
+      res.json({ businessOwners: service.listPlatformBusinessOwners(req.auth!.userId) });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.patch('/api/platform/business-owners/:userId', requireAuth, async (req: AuthedRequest, res: Response, next: NextFunction) => {
+    try {
+      const result = await service.updatePlatformBusinessOwner(
+        req.auth!.userId,
+        String(req.params.userId),
+        req.body ?? {},
+        req.auth!.sid
+      );
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/platform/system-readiness', requireAuth, (req: AuthedRequest, res: Response, next: NextFunction) => {
+    try {
+      res.json(service.getSystemReadinessReport(req.auth!.userId));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/platform/backups', requireAuth, async (req: AuthedRequest, res: Response, next: NextFunction) => {
+    try {
+      const label = typeof req.body?.label === 'string' ? req.body.label : undefined;
+      const stepUpPassword =
+        typeof req.body?.stepUpPassword === 'string' ? req.body.stepUpPassword : undefined;
+      const result = await service.createVerifiedBackup(
+        req.auth!.userId,
+        req.auth!.sid,
+        label,
+        stepUpPassword
+      );
+      res.status(201).json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/platform/maintenance/sweep', requireAuth, async (req: AuthedRequest, res: Response, next: NextFunction) => {
+    try {
+      // Verify Root Platform Owner before triggering manual maintenance sweep
+      service.getSystemReadinessReport(req.auth!.userId);
+      const asOfIso = typeof req.body?.asOfIso === 'string' ? req.body.asOfIso : undefined;
+      const result = await service.runMaintenanceSweep(asOfIso);
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
   // Business Admin Self-Service Subscription Management (scoped to organization)
   app.get(
     '/api/business/subscription',
@@ -1644,25 +2033,72 @@ export function createFocusApp(customDbPath?: string) {
 async function startServer() {
   const PORT = Number(process.env.PORT) || 3000;
   const app = createFocusApp();
+  const server = http.createServer(app);
 
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
+    const hmrDisabled = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      plugins: hmrDisabled
+        ? [
+            {
+              name: 'disable-vite-client-ws-when-hmr-disabled',
+              enforce: 'post',
+              transform(code, id) {
+                if (id.includes('vite/dist/client/client.mjs') || id === '/@vite/client') {
+                  return code.replace(
+                    'transport.connect(createHMRHandler(handleMessage));',
+                    '/* HMR disabled via DISABLE_HMR=true */'
+                  );
+                }
+              },
+            },
+          ]
+        : [],
+      server: {
+        middlewareMode: true,
+        hmr: hmrDisabled ? false : true,
+        ws: hmrDisabled ? false : { server },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distPath));
-    app.get('/{*splat}', (_req: Request, res: Response) => {
+    app.get(/^\/(?!api(?:\/|$)).*/, (_req: Request, res: Response) => {
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`FOCUS Rewards full-stack server listening on http://0.0.0.0:${PORT}`);
+  server.listen(PORT, '0.0.0.0', () => {
+    structuredLog('info', 'server_started', {
+      port: PORT,
+      nodeEnv: process.env.NODE_ENV ?? 'development',
+    });
   });
+
+  const service = app.locals.focusService as FocusBackendService;
+  const maintenanceJob = startMaintenanceJobs({
+    intervalMs: 15 * 60 * 1000,
+    onTick: async () => {
+      const summary = await service.runMaintenanceSweep();
+      structuredLog('info', 'maintenance_sweep_completed', summary);
+    },
+  });
+
+  const shutdown = (signal: string) => {
+    structuredLog('info', 'server_shutdown_initiated', { signal });
+    maintenanceJob.stop();
+    server.close(() => {
+      structuredLog('info', 'server_shutdown_complete', { signal });
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(1), 10_000).unref();
+  };
+
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
 // Start HTTP server only when executed directly (allows test imports of createFocusApp cleanly)

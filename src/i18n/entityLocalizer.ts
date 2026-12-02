@@ -1,5 +1,6 @@
 import type {
   AuditLogRecord,
+  BenefitFundingType,
   ChallengeRecord,
   CoinLedgerRecord,
   NotificationRecord,
@@ -8,6 +9,7 @@ import type {
   RewardStoreItemRecord,
   StructureUnitRecord,
 } from '../server/types';
+import { resolveCorporateRewardImageUrl } from '../shared/rewardMedia';
 import type { LocaleCode } from './types';
 
 function intlLocaleTag(locale: LocaleCode): string {
@@ -78,12 +80,72 @@ const CATEGORY_MAP: Record<string, { he: string; ka: string; en: string }> = {
   'Gaming & Digital': { en: 'Gaming & Digital', he: 'גיפטינג וגיימינג', ka: 'გეიმინგი და ციფრული' },
   'Sports & Leisure': { en: 'Sports & Leisure', he: 'ספורט ופנאי', ka: 'სპორტი და დასვენება' },
   'Sports & Football': { en: 'Sports & Football', he: 'ספורט וכדורגל', ka: 'სპორტი და ფეხბურთი' },
+  'Financial Incentives': {
+    en: 'Financial Incentives',
+    he: 'תמריצים כספיים',
+    ka: 'ფინანსური წახალისებები',
+  },
+  'Food & Dining': {
+    en: 'Food & Dining',
+    he: 'אוכל ומסעדות',
+    ka: 'კვება და რესტორნები',
+  },
+  'Time & Flexibility': {
+    en: 'Time & Flexibility',
+    he: 'זמן וגמישות',
+    ka: 'დრო და მოქნილობა',
+  },
+  'Wellness & Lifestyle': {
+    en: 'Wellness & Lifestyle',
+    he: 'רווחה ואורח חיים',
+    ka: 'კეთილდღეობა და ცხოვრების სტილი',
+  },
+  'Technology & Equipment': {
+    en: 'Technology & Equipment',
+    he: 'טכנולוגיה וציוד עבודה',
+    ka: 'ტექნოლოგიები და აღჭურვილობა',
+  },
+  'Professional Development': {
+    en: 'Professional Development',
+    he: 'פיתוח מקצועי',
+    ka: 'პროფესიული განვითარება',
+  },
+  'Premium Experiences': {
+    en: 'Premium Experiences',
+    he: 'חוויות פרימיום',
+    ka: 'პრემიუმ გამოცდილებები',
+  },
+  'Recognition & Team Benefits': {
+    en: 'Recognition & Team Benefits',
+    he: 'הוקרה והטבות צוות',
+    ka: 'აღიარება და გუნდური ბენეფიტები',
+  },
   'Achievement Rewards': { en: 'Achievement Rewards', he: 'תגמולי הישגים', ka: 'მიღწევის ჯილდოები' },
 };
 
 export function localizeCategory(category: string, locale: LocaleCode): string {
   const entry = CATEGORY_MAP[category];
   return entry ? entry[locale] : category;
+}
+
+export function localizeBenefitType(
+  benefitType: BenefitFundingType | undefined,
+  locale: LocaleCode
+): string {
+  const resolved: BenefitFundingType = benefitType ?? 'non_monetary_privilege';
+  if (locale === 'he') {
+    if (resolved === 'employer_funded') return 'במימון מעסיק';
+    if (resolved === 'third_party_voucher') return 'שובר צד שלישי';
+    return 'הטבה לא-כספית';
+  }
+  if (locale === 'ka') {
+    if (resolved === 'employer_funded') return 'დამსაქმებლის დაფინანსებით';
+    if (resolved === 'third_party_voucher') return 'პარტნიორის ვაუჩერი';
+    return 'არაფულადი პრივილეგია';
+  }
+  if (resolved === 'employer_funded') return 'Employer-Funded';
+  if (resolved === 'third_party_voucher') return 'Third-Party Voucher';
+  return 'Non-Monetary Privilege';
 }
 
 interface LocalizedRewardCopy {
@@ -419,15 +481,17 @@ export function localizeRewardItem(
   locale: LocaleCode
 ): RewardStoreItemRecord {
   const category = localizeCategory(item.category, locale);
+  const imageUrl = resolveCorporateRewardImageUrl(item.imageUrl, item.category);
   if (locale === 'en' || item.customEdited || TITLE_TO_ID_MAP[item.title] !== item.id) {
-    return { ...item, category };
+    return { ...item, category, imageUrl };
   }
   const mapped = REWARD_COPY_MAP[item.id]?.[locale];
   if (!mapped) {
-    return { ...item, category };
+    return { ...item, category, imageUrl };
   }
   return {
     ...item,
+    imageUrl,
     title: mapped.title,
     description: mapped.description,
     category,
@@ -901,6 +965,7 @@ export function localizeRedemption(ord: RedemptionRecord, locale: LocaleCode): R
   return {
     ...ord,
     rewardTitle: localizeRewardTitle(ord.rewardId, ord.rewardTitle, locale),
+    rewardImageUrl: resolveCorporateRewardImageUrl(ord.rewardImageUrl, ord.category),
   };
 }
 
@@ -1954,6 +2019,22 @@ export function localizeApiError(message: string, locale: LocaleCode): string {
     'Managers can only create access codes for their own assigned teams.': {
       he: 'מנהלים יכולים ליצור קודי הצטרפות אך ורק לצוותים המשויכים אליהם.',
       ka: 'მენეჯერებს შეუძლიათ კოდების შექმნა მხოლოდ საკუთარი გუნდებისთვის.',
+    },
+    'This employer-funded or HR benefit requires explicit Business Owner approval before employees can claim it.': {
+      he: 'הטבה זו (במימון מעסיק או משאבי אנוש) דורשת אישור מפורש של בעל העסק לפני שעובדים יוכלו לממש אותה.',
+      ka: 'ეს დამსაქმებლის ან HR ბენეფიტი საჭიროებს ბიზნესის მფლობელის დადასტურებას მოთხოვნამდე.',
+    },
+    'This benefit is restricted to specific eligible employees.': {
+      he: 'הטבה זו מוגבלת לעובדים זכאים ספציפיים בארגון.',
+      ka: 'ეს ბენეფიტი ხელმისაწვდომია მხოლოდ კონკრეტული უფლებამოსილი თანამშრომლებისთვის.',
+    },
+    'Only the Business Owner can approve or revoke financial and employment-related benefits.': {
+      he: 'רק בעל העסק (Business Owner) רשאי לאשר או לבטל הטבות כספיות והטבות תעסוקה.',
+      ka: 'მხოლოდ ბიზნესის მფლობელს შეუძლია ფინანსური და დასაქმების ბენეფიტების დამტკიცება.',
+    },
+    'Your session has expired. Please sign in again.': {
+      he: 'תוקף החיבור שלך פג. יש להתחבר מחדש כדי להמשיך.',
+      ka: 'თქვენი სესიის ვადა ამოიწურა. გთხოვთ შეხვიდეთ ხელახლა.',
     },
   };
 

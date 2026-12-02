@@ -3,6 +3,7 @@ import { Bell, Building2, Check, Coins, LogIn, Menu, Moon, Sun, X } from 'lucide
 import { useFocusApp } from '../../context/FocusAppContext';
 import { useTheme } from '../../context/ThemeContext';
 import { APP_EXTENDED_COPY } from '../../i18n/appCopy';
+import { PUBLIC_LANDING_COPY } from '../../i18n/landingCopy';
 import { useI18n } from '../../i18n/I18nContext';
 import { localizeNotification } from '../../i18n/entityLocalizer';
 import { LanguageSwitcher } from '../../platform/components/LanguageSwitcher';
@@ -117,10 +118,25 @@ export function TopNav({ activeSection, onNavigate }: TopNavProps) {
     (role === 'work:employee' && hasDelegatedAdminPermissions);
   const isPlatformOwner = role === 'platform:platform_admin';
 
+  const landingCopy = PUBLIC_LANDING_COPY[locale];
+
   const handleSelectSection = (section: PlatformSection) => {
     onNavigate(section);
     setMobileMenuOpen(false);
     setNotifOpen(false);
+  };
+
+  const handlePublicAnchor = (anchorId: string) => {
+    setMobileMenuOpen(false);
+    setNotifOpen(false);
+    if (activeSection !== 'overview') {
+      onNavigate('overview');
+      window.setTimeout(() => {
+        document.getElementById(anchorId)?.scrollIntoView({ behavior: 'smooth' });
+      }, 80);
+      return;
+    }
+    document.getElementById(anchorId)?.scrollIntoView({ behavior: 'smooth' });
   };
 
   const activityLabel = locale === 'he' ? 'פעילות' : locale === 'ka' ? 'აქტივობა' : 'Activity';
@@ -135,6 +151,14 @@ export function TopNav({ activeSection, onNavigate }: TopNavProps) {
     { id: 'profile', label: t.ui.topNav.profile },
   ];
 
+  const platformOwnerNavItems: { id: PlatformSection; label: string }[] = [
+    { id: 'super-admin', label: ext.nav.superAdmin },
+    { id: 'subscriptions', label: ext.nav.subscriptions },
+    { id: 'profile', label: t.ui.topNav.profile },
+  ];
+
+  const primaryNavItems = isPlatformOwner ? platformOwnerNavItems : employeeNavItems;
+
   const isNavItemActive = (id: PlatformSection) => {
     if (id === 'activity') {
       return activeSection === 'activity' || activeSection === 'tasks';
@@ -142,26 +166,30 @@ export function TopNav({ activeSection, onNavigate }: TopNavProps) {
     return activeSection === id;
   };
 
-  const mobileDrawerItems: { id: PlatformSection; label: string }[] = [
-    ...employeeNavItems,
-    ...(isWorkLeader ? [{ id: 'admin' as PlatformSection, label: adminPortalLabel }] : []),
-    ...(isPlatformOwner
-      ? [
-          { id: 'admin' as PlatformSection, label: adminPortalLabel },
-          { id: 'subscriptions' as PlatformSection, label: ext.nav.subscriptions },
-          { id: 'super-admin' as PlatformSection, label: ext.nav.superAdmin },
-        ]
-      : []),
-    { id: 'overview', label: t.nav.overview },
-    { id: 'pricing', label: t.ui.topNav.pricing },
-  ];
+  const mobileDrawerItems: { id: PlatformSection; label: string }[] = !workspace
+    ? [
+        { id: 'overview', label: t.nav.overview },
+        { id: 'pricing', label: landingCopy.nav.pricing },
+      ]
+    : isPlatformOwner
+    ? [
+        ...platformOwnerNavItems,
+        { id: 'overview', label: t.nav.overview },
+        { id: 'pricing', label: t.ui.topNav.pricing },
+      ]
+    : [
+        ...employeeNavItems,
+        ...(isWorkLeader ? [{ id: 'admin' as PlatformSection, label: adminPortalLabel }] : []),
+        { id: 'overview', label: t.nav.overview },
+        { id: 'pricing', label: t.ui.topNav.pricing },
+      ];
 
   return (
     <header className="sticky top-0 z-30 border-b border-[#E2DED5] bg-white/95 backdrop-blur-xl dark:border-white/[0.08] dark:bg-[#050505]/90">
       <div className="mx-auto flex h-14 max-w-7xl items-center justify-between gap-8 px-4 sm:px-6 lg:px-8">
         <button
           type="button"
-          onClick={() => handleSelectSection('overview')}
+          onClick={() => handleSelectSection(isPlatformOwner ? 'super-admin' : 'overview')}
           aria-label="FOCUS Rewards"
           className="inline-flex shrink-0 items-center gap-2.5 whitespace-nowrap"
         >
@@ -183,33 +211,76 @@ export function TopNav({ activeSection, onNavigate }: TopNavProps) {
         </button>
 
         <nav aria-label={ext.nav.primaryNavAria} className="hidden h-14 items-center gap-6 lg:flex">
-          {employeeNavItems.map((item) => {
-            const isActive = isNavItemActive(item.id);
-            return (
+          {!workspace ? (
+            <>
               <button
-                key={item.id}
                 type="button"
-                onClick={() => handleSelectSection(item.id)}
+                onClick={() => handlePublicAnchor('for-employees')}
+                className="relative inline-flex h-14 shrink-0 items-center whitespace-nowrap px-0.5 text-sm font-medium text-slate-600 transition-colors duration-150 hover:text-slate-950 dark:text-[#A3A3A3] dark:hover:text-[#FFFFFF]"
+              >
+                {landingCopy.nav.forEmployees}
+              </button>
+              <button
+                type="button"
+                onClick={() => handlePublicAnchor('for-businesses')}
+                className="relative inline-flex h-14 shrink-0 items-center whitespace-nowrap px-0.5 text-sm font-medium text-slate-600 transition-colors duration-150 hover:text-slate-950 dark:text-[#A3A3A3] dark:hover:text-[#FFFFFF]"
+              >
+                {landingCopy.nav.forBusinesses}
+              </button>
+              <button
+                type="button"
+                onClick={() => handlePublicAnchor('corporate-benefits')}
+                className="relative inline-flex h-14 shrink-0 items-center whitespace-nowrap px-0.5 text-sm font-medium text-slate-600 transition-colors duration-150 hover:text-slate-950 dark:text-[#A3A3A3] dark:hover:text-[#FFFFFF]"
+              >
+                {landingCopy.nav.rewards}
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSelectSection('pricing')}
                 className={`relative inline-flex h-14 shrink-0 items-center whitespace-nowrap px-0.5 text-sm font-medium transition-colors duration-150 ${
-                  isActive
+                  activeSection === 'pricing'
                     ? 'font-semibold text-[#8B6D1B] dark:text-[#FFE26A]'
                     : 'text-slate-600 hover:text-slate-950 dark:text-[#A3A3A3] dark:hover:text-[#FFFFFF]'
                 }`}
               >
-                {item.label}
-                {isActive && (
+                {landingCopy.nav.pricing}
+                {activeSection === 'pricing' && (
                   <span
                     aria-hidden="true"
-                    className="absolute inset-x-0 bottom-0 h-0.5 rounded-full bg-gradient-to-r from-[#FFE26A] via-[#F5C518] to-[#D4AF37] shadow-[0_0_12px_rgba(245,197,24,0.75)]"
+                    className="absolute inset-x-0 bottom-0 h-0.5 rounded-full bg-gradient-to-r from-[#FFE26A] via-[#F5C518] to-[#D4AF37]"
                   />
                 )}
               </button>
-            );
-          })}
+            </>
+          ) : (
+            primaryNavItems.map((item) => {
+              const isActive = isNavItemActive(item.id);
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => handleSelectSection(item.id)}
+                  className={`relative inline-flex h-14 shrink-0 items-center whitespace-nowrap px-0.5 text-sm font-medium transition-colors duration-150 ${
+                    isActive
+                      ? 'font-semibold text-[#8B6D1B] dark:text-[#FFE26A]'
+                      : 'text-slate-600 hover:text-slate-950 dark:text-[#A3A3A3] dark:hover:text-[#FFFFFF]'
+                  }`}
+                >
+                  {item.label}
+                  {isActive && (
+                    <span
+                      aria-hidden="true"
+                      className="absolute inset-x-0 bottom-0 h-0.5 rounded-full bg-gradient-to-r from-[#FFE26A] via-[#F5C518] to-[#D4AF37] shadow-[0_0_12px_rgba(245,197,24,0.75)]"
+                    />
+                  )}
+                </button>
+              );
+            })
+          )}
         </nav>
 
         <div className="relative flex shrink-0 items-center gap-2">
-          {workspace && (
+          {workspace && !isPlatformOwner && (
             <button
               type="button"
               onClick={() => handleSelectSection('rewards')}
@@ -232,6 +303,7 @@ export function TopNav({ activeSection, onNavigate }: TopNavProps) {
             {isDark ? <Sun className="h-4 w-4 text-[#FFE26A]" /> : <Moon className="h-4 w-4" />}
           </button>
 
+          {workspace && (
           <div ref={notifRef} className="relative">
             <button
               type="button"
@@ -298,10 +370,11 @@ export function TopNav({ activeSection, onNavigate }: TopNavProps) {
               </div>
             )}
           </div>
+          )}
 
           <LanguageSwitcher variant="compact" />
 
-          {(isWorkLeader || isPlatformOwner) && (
+          {workspace && (isWorkLeader || isPlatformOwner) && (
             <button
               type="button"
               onClick={() =>
@@ -314,22 +387,34 @@ export function TopNav({ activeSection, onNavigate }: TopNavProps) {
             </button>
           )}
 
+          {!workspace && !setupRequired && (
+            <button
+              type="button"
+              onClick={() => openAuthModal(demoAuthEnabled ? 'roles' : 'signin')}
+              className="hidden min-h-[40px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border border-[#E2DED5] bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 transition-colors hover:border-[#F5C518] dark:border-white/[0.12] dark:bg-[#141414] dark:text-[#FFFFFF] sm:inline-flex"
+            >
+              <LogIn className="h-3.5 w-3.5 shrink-0 text-[#8B6D1B] dark:text-[#FFE26A]" aria-hidden="true" />
+              <span>{landingCopy.nav.login}</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => {
-              if (demoAuthEnabled) openAuthModal('roles');
-              else if (workspace) handleSelectSection('profile');
-              else openAuthModal(setupRequired ? 'setup' : 'signin');
+              if (workspace) handleSelectSection('profile');
+              else if (setupRequired) openAuthModal('setup');
+              else if (demoAuthEnabled) openAuthModal('roles');
+              else openAuthModal(publicBootstrap?.trialEnabled !== false ? 'trial' : 'owner');
             }}
-            className="btn-gold-luxury hidden min-h-[40px] max-w-[180px] shrink-0 items-center gap-2 whitespace-nowrap rounded-xl px-3.5 py-2 text-xs sm:inline-flex"
+            className="btn-gold-luxury hidden min-h-[40px] max-w-[200px] shrink-0 items-center gap-2 whitespace-nowrap rounded-xl px-3.5 py-2 text-xs sm:inline-flex"
           >
-            <LogIn className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            {workspace && <LogIn className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />}
             <span className="truncate">
               {workspace
                 ? ext.roles[workspace.currentUser.role] ?? workspace.currentUser.displayName
                 : setupRequired
                 ? ext.auth.setupTab
-                : t.ui.topNav.signIn}
+                : landingCopy.nav.createBusiness}
             </span>
           </button>
 
@@ -348,6 +433,31 @@ export function TopNav({ activeSection, onNavigate }: TopNavProps) {
       {mobileMenuOpen && (
         <div className="max-h-[calc(100vh-4rem)] overflow-y-auto border-t border-[#E2DED5] bg-white px-4 py-4 dark:border-white/[0.08] dark:bg-[#080808] lg:hidden">
           <nav aria-label={ext.nav.mobileNavAria} className="grid grid-cols-1 gap-1 sm:grid-cols-2">
+            {!workspace && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => handlePublicAnchor('for-employees')}
+                  className="flex min-h-[44px] w-full items-center justify-between rounded-xl px-3.5 py-2.5 text-start text-sm font-medium text-slate-700 hover:bg-[#F7F6F2] dark:text-[#A3A3A3] dark:hover:bg-[#141414] dark:hover:text-[#FFFFFF]"
+                >
+                  <span>{landingCopy.nav.forEmployees}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handlePublicAnchor('for-businesses')}
+                  className="flex min-h-[44px] w-full items-center justify-between rounded-xl px-3.5 py-2.5 text-start text-sm font-medium text-slate-700 hover:bg-[#F7F6F2] dark:text-[#A3A3A3] dark:hover:bg-[#141414] dark:hover:text-[#FFFFFF]"
+                >
+                  <span>{landingCopy.nav.forBusinesses}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handlePublicAnchor('corporate-benefits')}
+                  className="flex min-h-[44px] w-full items-center justify-between rounded-xl px-3.5 py-2.5 text-start text-sm font-medium text-slate-700 hover:bg-[#F7F6F2] dark:text-[#A3A3A3] dark:hover:bg-[#141414] dark:hover:text-[#FFFFFF]"
+                >
+                  <span>{landingCopy.nav.rewards}</span>
+                </button>
+              </>
+            )}
             {mobileDrawerItems.map((item) => {
               const isActive = isNavItemActive(item.id);
               return (

@@ -13,12 +13,15 @@ import {
   type AgeGroupTier,
   type AnalyticsFilterParams,
   type AppRole,
+  type BenefitFundingType,
+  type BenefitsAnalyticsSummary,
   type BusinessOnboardingInviteSummary,
   type BusinessSubscriptionBundle,
   type FocusInterruptionReason,
   type FocusInterruptionRecord,
   type FocusSessionMode,
   type FocusSessionRecord,
+  type GlobalFinancialDashboardPayload,
   type GoalRecord,
   type GranularPermissionKey,
   type ManagerDelegationFlags,
@@ -186,6 +189,10 @@ interface FocusAppContextValue {
   readonly formatMoney: (usdBaselineAmount: number) => string;
   readonly error: string | null;
   readonly lastErrorCode: string | null;
+  readonly sessionExpiredNotice: string | null;
+  readonly dismissSessionExpiredNotice: () => void;
+  readonly sessionRememberMe: boolean;
+  readonly sessionExpiresAt: string | null;
   readonly orgAccessBlocked: { readonly code: string; readonly message: string } | null;
   readonly notice: string | null;
   readonly sessionCelebration: SessionCelebrationModal | null;
@@ -248,7 +255,26 @@ interface FocusAppContextValue {
   readonly dismissRedemptionReceipt: () => void;
   readonly setCurrencyOverride: (currency: SupportedCurrency) => void;
   readonly selectSuperAdminOrg: (orgId: string) => Promise<void>;
-  readonly signIn: (email: string, password: string) => Promise<AppRole | null>;
+  readonly signIn: (
+    email: string,
+    password: string,
+    options?: { totpCode?: string; recoveryCode?: string; rememberMe?: boolean }
+  ) => Promise<AppRole | null>;
+  readonly beginMfaSetup: () => Promise<{ secret: string; otpauthUri: string; issuer: string } | null>;
+  readonly confirmMfaSetup: (totpCode: string) => Promise<{ mfaEnabled: true; backupCodes: string[] } | null>;
+  readonly disableMfa: (password: string, code: string) => Promise<boolean>;
+  readonly requestEmailVerification: () => Promise<{
+    accepted: true;
+    emailDelivery: {
+      delivered: boolean;
+      status: 'sent' | 'not_configured' | 'failed';
+      provider: string;
+      messageId?: string;
+      reason?: string;
+    };
+  } | null>;
+  readonly verifyEmailToken: (verificationToken: string) => Promise<{ verified: true; email: string } | null>;
+  readonly signOutAllDevices: () => Promise<number | null>;
   readonly bootstrapInitialAdmin: (payload: {
     displayName: string;
     email: string;
@@ -450,6 +476,11 @@ interface FocusAppContextValue {
     limitedTimeLabel?: string;
     targetAudience?: 'all' | 'students' | 'employees' | 'customers';
     allowedStructureIds?: string[];
+    allowedUserIds?: string[];
+    benefitType?: BenefitFundingType;
+    requiresApproval?: boolean;
+    employerApproved?: boolean;
+    recordedCostUsd?: number | null;
     fulfillmentType?: 'live' | 'preview';
     providerType?: RewardProviderType;
     exclusive?: boolean;
@@ -475,6 +506,11 @@ interface FocusAppContextValue {
       exclusive?: boolean;
       targetAudience?: 'all' | 'students' | 'employees' | 'customers';
       allowedStructureIds?: string[];
+      allowedUserIds?: string[];
+      benefitType?: BenefitFundingType;
+      requiresApproval?: boolean;
+      employerApproved?: boolean;
+      recordedCostUsd?: number | null;
       providerType?: RewardProviderType;
       fulfillmentType?: 'live' | 'preview';
       redemptionTerms?: string;
@@ -482,6 +518,26 @@ interface FocusAppContextValue {
       expiresAt?: string;
     }
   ) => Promise<boolean>;
+  readonly setBenefitOwnerApproval: (itemId: string, approved: boolean) => Promise<boolean>;
+  readonly createRewardCategory: (payload: {
+    name: string;
+    description?: string;
+    defaultFundingType?: BenefitFundingType;
+    requiresOwnerApproval?: boolean;
+  }) => Promise<boolean>;
+  readonly updateRewardCategory: (
+    categoryId: string,
+    patch: {
+      name?: string;
+      description?: string;
+      defaultFundingType?: BenefitFundingType;
+      requiresOwnerApproval?: boolean;
+      active?: boolean;
+      sortOrder?: number;
+    }
+  ) => Promise<boolean>;
+  readonly deleteRewardCategory: (categoryId: string) => Promise<boolean>;
+  readonly fetchBenefitsAnalytics: () => Promise<BenefitsAnalyticsSummary | null>;
   readonly replaceStoreItem: (
     oldItemId: string,
     payload: {
@@ -645,6 +701,7 @@ interface FocusAppContextValue {
         | 'grant_grace_period'
         | 'reactivate'
         | 'record_payment'
+        | 'record_failed_payment'
         | 'mark_unpaid'
         | 'update_settings';
       reason?: string;
@@ -723,7 +780,23 @@ interface FocusAppContextValue {
       stepUpPassword?: string;
     }
   ) => Promise<boolean>;
+  readonly fetchGlobalFinancials: () => Promise<GlobalFinancialDashboardPayload | null>;
+  readonly createPlatformOrganization: (
+    payload: Parameters<typeof focusApi.createPlatformOrganization>[1]
+  ) => Promise<{
+    organization: OrganizationRecord;
+    businessOwnerInvite?: { invite: BusinessOnboardingInviteSummary; code: string; token: string };
+  } | null>;
+  readonly updatePlatformOrganizationCommercial: (
+    orgId: string,
+    patch: Parameters<typeof focusApi.updatePlatformOrganizationCommercial>[2]
+  ) => Promise<boolean>;
+  readonly updatePlatformBusinessOwner: (
+    targetUserId: string,
+    payload: Parameters<typeof focusApi.updatePlatformBusinessOwner>[2]
+  ) => Promise<boolean>;
   readonly createBusinessOnboardingInvite: (payload: {
+    organizationId?: string;
     intendedCompanyName?: string;
     intendedEmail?: string;
     planTier?: SubscriptionPlanTier;
@@ -881,6 +954,9 @@ export function FocusAppProvider({ children }: { children: React.ReactNode }) {
   const [busy, setBusy] = useState(false);
   const [rawError, setRawError] = useState<string | null>(null);
   const [lastErrorCode, setLastErrorCode] = useState<string | null>(null);
+  const [sessionExpiredReasonCode, setSessionExpiredReasonCode] = useState<string | null>(null);
+  const [sessionRememberMe, setSessionRememberMe] = useState<boolean>(false);
+  const [sessionExpiresAt, setSessionExpiresAt] = useState<string | null>(null);
   const [orgAccessBlocked, setOrgAccessBlocked] = useState<{
     code: string;
     message: string;
@@ -936,6 +1012,27 @@ export function FocusAppProvider({ children }: { children: React.ReactNode }) {
     [rawError, locale]
   );
 
+  const sessionExpiredNotice = useMemo(() => {
+    if (!sessionExpiredReasonCode) return null;
+    if (sessionExpiredReasonCode === 'SESSION_REVOKED') {
+      if (locale === 'he') return 'ההפעלה הקודמת שלך בוטלה. יש להתחבר מחדש כדי להמשיך.';
+      if (locale === 'ka') return 'თქვენი წინა სესია გაუქმდა. გასაგრძელებლად ხელახლა შედით ანგარიშში.';
+      return 'Your previous session was signed out or revoked. Please sign in again to continue.';
+    }
+    if (sessionExpiredReasonCode === 'ACCOUNT_SUSPENDED') {
+      if (locale === 'he') return 'החשבון מושעה. פנה למנהל הארגון לפרטים נוספים.';
+      if (locale === 'ka') return 'ანგარიში შეჩერებულია. დაუკავშირდით ორგანიზაციის ადმინისტრატორს.';
+      return 'Your account is suspended. Please contact your organization administrator.';
+    }
+    if (locale === 'he') return 'פג תוקף ההפעלה שלך. יש להתחבר מחדש כדי להמשיך בבטחה.';
+    if (locale === 'ka') return 'თქვენი სესიის ვადა ამოიწურა. უსაფრთხოდ გასაგრძელებლად ხელახლა შედით.';
+    return 'Your session has expired. Please sign in again to continue securely.';
+  }, [sessionExpiredReasonCode, locale]);
+
+  const dismissSessionExpiredNotice = useCallback(() => {
+    setSessionExpiredReasonCode(null);
+  }, []);
+
   const notice = useMemo(() => {
     if (!noticeDescriptor) return null;
     const template = ext.notices[noticeDescriptor.key];
@@ -989,13 +1086,22 @@ export function FocusAppProvider({ children }: { children: React.ReactNode }) {
             : '';
         const [boot, existingSession] = await Promise.all([
           focusApi.getPublicBootstrap(urlSubdomain || undefined),
-          focusApi.getSession().catch(() => ({ session: null })),
+          focusApi
+            .getSession()
+            .catch(() => ({ session: null, expiredReason: undefined as string | undefined })),
         ]);
         if (!active) return;
         setPublicBootstrap(boot);
         if (existingSession.session) {
           setAuthToken(existingSession.session.token);
           setWorkspace(existingSession.session.workspace);
+          setSessionRememberMe(Boolean(existingSession.session.rememberMe));
+          setSessionExpiresAt(existingSession.session.expiresAt ?? null);
+          setSessionExpiredReasonCode(null);
+        } else if (existingSession.expiredReason) {
+          setSessionExpiredReasonCode(existingSession.expiredReason);
+          setAuthModalTab('signin');
+          setAuthModalOpen(true);
         } else if (urlInvite) {
           setPendingInviteToken(urlInvite);
           setAuthModalTab('invite');
@@ -1062,6 +1168,19 @@ export function FocusAppProvider({ children }: { children: React.ReactNode }) {
         if (err instanceof FocusApiError) {
           setLastErrorCode(err.code);
           if (
+            err.status === 401 &&
+            (err.code === 'SESSION_EXPIRED' ||
+              err.code === 'SESSION_REVOKED' ||
+              err.code === 'INVALID_TOKEN')
+          ) {
+            setAuthToken(null);
+            setWorkspace(null);
+            setSessionRememberMe(false);
+            setSessionExpiresAt(null);
+            setSessionExpiredReasonCode(err.code === 'SESSION_REVOKED' ? 'SESSION_REVOKED' : 'SESSION_EXPIRED');
+            setAuthModalTab('signin');
+            setAuthModalOpen(true);
+          } else if (
             err.code.startsWith('ORG_SUBSCRIPTION_') ||
             err.code === 'ORG_PAYMENT_REQUIRED' ||
             err.code === 'ORG_ACCESS_BLOCKED'
@@ -1081,22 +1200,27 @@ export function FocusAppProvider({ children }: { children: React.ReactNode }) {
   );
 
   const selectSuperAdminOrg = useCallback(
-    async (orgId: string) => {
-      if (!authToken) return;
-      setSelectedSuperAdminOrgId(orgId);
-      const next = await runAction(() => focusApi.getWorkspace(authToken, orgId));
-      if (next) setWorkspace(next);
+    async (_orgId: string) => {
+      // Privacy boundary: Root Platform Owner cannot impersonate or enter customer operational workspaces.
+      setSelectedSuperAdminOrgId(undefined);
     },
-    [authToken, runAction]
+    []
   );
 
   const signIn = useCallback(
-    async (email: string, password: string): Promise<AppRole | null> => {
-      const res = await runAction(() => focusApi.login(email, password));
+    async (
+      email: string,
+      password: string,
+      options?: { totpCode?: string; recoveryCode?: string; rememberMe?: boolean }
+    ): Promise<AppRole | null> => {
+      const res = await runAction(() => focusApi.login(email, password, options));
       if (!res) return null;
       setOrgAccessBlocked(null);
+      setSessionExpiredReasonCode(null);
       setAuthToken(res.token);
       setWorkspace(res.workspace);
+      setSessionRememberMe(Boolean(res.rememberMe ?? options?.rememberMe));
+      setSessionExpiresAt(res.expiresAt ?? null);
       setSelectedSuperAdminOrgId(undefined);
       setNoticeDescriptor({
         key: 'signedInAs',
@@ -1338,6 +1462,9 @@ export function FocusAppProvider({ children }: { children: React.ReactNode }) {
   const signOut = useCallback(() => {
     const tokenToRevoke = authToken;
     setOrgAccessBlocked(null);
+    setSessionExpiredReasonCode(null);
+    setSessionRememberMe(false);
+    setSessionExpiresAt(null);
     setAuthToken(null);
     setWorkspace(null);
     setSelectedSuperAdminOrgId(undefined);
@@ -1345,6 +1472,70 @@ export function FocusAppProvider({ children }: { children: React.ReactNode }) {
     setAuthModalOpen(true);
     void focusApi.logout(tokenToRevoke).catch(() => {});
   }, [authToken, publicBootstrap?.setupRequired]);
+
+  const signOutAllDevices = useCallback(async (): Promise<number | null> => {
+    const tokenToRevoke = authToken;
+    if (!tokenToRevoke) return null;
+    const res = await runAction(() => focusApi.logoutAll(tokenToRevoke));
+    if (!res) return null;
+    setOrgAccessBlocked(null);
+    setSessionExpiredReasonCode(null);
+    setSessionRememberMe(false);
+    setSessionExpiresAt(null);
+    setAuthToken(null);
+    setWorkspace(null);
+    setSelectedSuperAdminOrgId(undefined);
+    setAuthModalTab(publicBootstrap?.setupRequired ? 'setup' : 'signin');
+    setAuthModalOpen(true);
+    return res.revokedCount;
+  }, [authToken, publicBootstrap?.setupRequired, runAction]);
+
+  const beginMfaSetup = useCallback(async () => {
+    if (!authToken) return null;
+    return runAction(() => focusApi.beginMfaSetup(authToken));
+  }, [authToken, runAction]);
+
+  const confirmMfaSetup = useCallback(
+    async (totpCode: string) => {
+      if (!authToken) return null;
+      const res = await runAction(() => focusApi.confirmMfaSetup(authToken, totpCode));
+      if (!res) return null;
+      const refreshed = await focusApi.getWorkspace(authToken, selectedSuperAdminOrgId).catch(() => null);
+      if (refreshed) setWorkspace(refreshed);
+      return res;
+    },
+    [authToken, runAction, selectedSuperAdminOrgId]
+  );
+
+  const disableMfa = useCallback(
+    async (password: string, code: string) => {
+      if (!authToken) return false;
+      const res = await runAction(() => focusApi.disableMfa(authToken, password, code));
+      if (!res) return false;
+      const refreshed = await focusApi.getWorkspace(authToken, selectedSuperAdminOrgId).catch(() => null);
+      if (refreshed) setWorkspace(refreshed);
+      return true;
+    },
+    [authToken, runAction, selectedSuperAdminOrgId]
+  );
+
+  const requestEmailVerification = useCallback(async () => {
+    if (!authToken) return null;
+    return runAction(() => focusApi.requestEmailVerification(authToken));
+  }, [authToken, runAction]);
+
+  const verifyEmailToken = useCallback(
+    async (verificationToken: string) => {
+      const res = await runAction(() => focusApi.verifyEmailToken(verificationToken));
+      if (!res) return null;
+      if (authToken) {
+        const refreshed = await focusApi.getWorkspace(authToken, selectedSuperAdminOrgId).catch(() => null);
+        if (refreshed) setWorkspace(refreshed);
+      }
+      return res;
+    },
+    [authToken, runAction, selectedSuperAdminOrgId]
+  );
 
   const updatePreferences = useCallback(
     async (patch: Partial<UserPreferencesRecord> & { displayName?: string }) => {
@@ -1836,6 +2027,11 @@ export function FocusAppProvider({ children }: { children: React.ReactNode }) {
       limitedTimeLabel?: string;
       targetAudience?: 'all' | 'students' | 'employees' | 'customers';
       allowedStructureIds?: string[];
+      allowedUserIds?: string[];
+      benefitType?: BenefitFundingType;
+      requiresApproval?: boolean;
+      employerApproved?: boolean;
+      recordedCostUsd?: number | null;
       fulfillmentType?: 'live' | 'preview';
       providerType?: RewardProviderType;
       exclusive?: boolean;
@@ -1877,6 +2073,11 @@ export function FocusAppProvider({ children }: { children: React.ReactNode }) {
         exclusive?: boolean;
         targetAudience?: 'all' | 'students' | 'employees' | 'customers';
         allowedStructureIds?: string[];
+        allowedUserIds?: string[];
+        benefitType?: BenefitFundingType;
+        requiresApproval?: boolean;
+        employerApproved?: boolean;
+        recordedCostUsd?: number | null;
         providerType?: RewardProviderType;
         fulfillmentType?: 'live' | 'preview';
         redemptionTerms?: string;
@@ -1898,6 +2099,88 @@ export function FocusAppProvider({ children }: { children: React.ReactNode }) {
     },
     [authToken, runAction, selectedSuperAdminOrgId]
   );
+
+  const setBenefitOwnerApproval = useCallback(
+    async (itemId: string, approved: boolean) => {
+      if (!authToken) return false;
+      const next = await runAction(() =>
+        focusApi.setBenefitOwnerApproval(authToken, itemId, approved, selectedSuperAdminOrgId)
+      );
+      if (!next) return false;
+      setWorkspace(next);
+      setNoticeDescriptor({ key: 'updatedReward' });
+      return true;
+    },
+    [authToken, runAction, selectedSuperAdminOrgId]
+  );
+
+  const createRewardCategory = useCallback(
+    async (payload: {
+      name: string;
+      description?: string;
+      defaultFundingType?: BenefitFundingType;
+      requiresOwnerApproval?: boolean;
+    }) => {
+      if (!authToken) return false;
+      const next = await runAction(() =>
+        focusApi.createRewardCategory(authToken, {
+          ...payload,
+          targetOrgId: selectedSuperAdminOrgId,
+        })
+      );
+      if (!next) return false;
+      setWorkspace(next);
+      setNoticeDescriptor({ key: 'updatedReward' });
+      return true;
+    },
+    [authToken, runAction, selectedSuperAdminOrgId]
+  );
+
+  const updateRewardCategory = useCallback(
+    async (
+      categoryId: string,
+      patch: {
+        name?: string;
+        description?: string;
+        defaultFundingType?: BenefitFundingType;
+        requiresOwnerApproval?: boolean;
+        active?: boolean;
+        sortOrder?: number;
+      }
+    ) => {
+      if (!authToken) return false;
+      const next = await runAction(() =>
+        focusApi.updateRewardCategory(authToken, categoryId, {
+          ...patch,
+          orgId: selectedSuperAdminOrgId,
+        })
+      );
+      if (!next) return false;
+      setWorkspace(next);
+      setNoticeDescriptor({ key: 'updatedReward' });
+      return true;
+    },
+    [authToken, runAction, selectedSuperAdminOrgId]
+  );
+
+  const deleteRewardCategory = useCallback(
+    async (categoryId: string) => {
+      if (!authToken) return false;
+      const next = await runAction(() =>
+        focusApi.deleteRewardCategory(authToken, categoryId, selectedSuperAdminOrgId)
+      );
+      if (!next) return false;
+      setWorkspace(next);
+      setNoticeDescriptor({ key: 'updatedReward' });
+      return true;
+    },
+    [authToken, runAction, selectedSuperAdminOrgId]
+  );
+
+  const fetchBenefitsAnalytics = useCallback(async () => {
+    if (!authToken) return null;
+    return runAction(() => focusApi.getBenefitsAnalytics(authToken, selectedSuperAdminOrgId));
+  }, [authToken, runAction, selectedSuperAdminOrgId]);
 
   const replaceStoreItem = useCallback(
     async (
@@ -2477,8 +2760,63 @@ export function FocusAppProvider({ children }: { children: React.ReactNode }) {
     [authToken, runAction, selectedSuperAdminOrgId]
   );
 
+  const fetchGlobalFinancials = useCallback(async () => {
+    if (!authToken) return null;
+    return runAction(() => focusApi.getGlobalFinancialDashboard(authToken));
+  }, [authToken, runAction]);
+
+  const createPlatformOrganization = useCallback(
+    async (payload: Parameters<typeof focusApi.createPlatformOrganization>[1]) => {
+      if (!authToken) return null;
+      const res = await runAction(() => focusApi.createPlatformOrganization(authToken, payload));
+      if (!res) return null;
+      setPlatformControlOverview(res.overview);
+      setNoticeDescriptor({ key: 'updatedOrg' });
+      return {
+        organization: res.organization,
+        businessOwnerInvite: res.businessOwnerInvite,
+      };
+    },
+    [authToken, runAction]
+  );
+
+  const updatePlatformOrganizationCommercial = useCallback(
+    async (
+      orgId: string,
+      patch: Parameters<typeof focusApi.updatePlatformOrganizationCommercial>[2]
+    ) => {
+      if (!authToken) return false;
+      const overview = await runAction(() =>
+        focusApi.updatePlatformOrganizationCommercial(authToken, orgId, patch)
+      );
+      if (!overview) return false;
+      setPlatformControlOverview(overview);
+      setNoticeDescriptor({ key: 'updatedOrg' });
+      return true;
+    },
+    [authToken, runAction]
+  );
+
+  const updatePlatformBusinessOwner = useCallback(
+    async (
+      targetUserId: string,
+      payload: Parameters<typeof focusApi.updatePlatformBusinessOwner>[2]
+    ) => {
+      if (!authToken) return false;
+      const overview = await runAction(() =>
+        focusApi.updatePlatformBusinessOwner(authToken, targetUserId, payload)
+      );
+      if (!overview) return false;
+      setPlatformControlOverview(overview);
+      setNoticeDescriptor({ key: 'updatedUser' });
+      return true;
+    },
+    [authToken, runAction]
+  );
+
   const createBusinessOnboardingInvite = useCallback(
     async (payload: {
+      organizationId?: string;
       intendedCompanyName?: string;
       intendedEmail?: string;
       planTier?: SubscriptionPlanTier;
@@ -2955,11 +3293,9 @@ export function FocusAppProvider({ children }: { children: React.ReactNode }) {
     (perm: AdminPermissionKey) => {
       const user = workspace?.currentUser;
       if (!user) return false;
-      if (
-        user.role === 'platform:platform_admin' ||
-        user.role === 'work:owner' ||
-        user.role === 'school:admin'
-      ) {
+      // Privacy boundary: Root Platform Owner does NOT hold internal customer operational permissions.
+      if (user.role === 'platform:platform_admin') return false;
+      if (user.role === 'work:owner' || user.role === 'school:admin') {
         return true;
       }
       if (user.role === 'work:admin') {
@@ -2995,11 +3331,8 @@ export function FocusAppProvider({ children }: { children: React.ReactNode }) {
     (perm: GranularPermissionKey) => {
       const user = workspace?.currentUser;
       if (!user) return false;
-      if (
-        user.role === 'platform:platform_admin' ||
-        user.role === 'work:owner' ||
-        user.role === 'school:admin'
-      ) {
+      if (user.role === 'platform:platform_admin') return false;
+      if (user.role === 'work:owner' || user.role === 'school:admin') {
         return true;
       }
       return Boolean(user.effectivePermissions?.includes(perm));
@@ -3028,6 +3361,10 @@ export function FocusAppProvider({ children }: { children: React.ReactNode }) {
     formatMoney,
     error,
     lastErrorCode,
+    sessionExpiredNotice,
+    dismissSessionExpiredNotice,
+    sessionRememberMe,
+    sessionExpiresAt,
     orgAccessBlocked,
     notice,
     sessionCelebration,
@@ -3059,6 +3396,11 @@ export function FocusAppProvider({ children }: { children: React.ReactNode }) {
     setCurrencyOverride,
     selectSuperAdminOrg,
     signIn,
+    beginMfaSetup,
+    confirmMfaSetup,
+    disableMfa,
+    requestEmailVerification,
+    verifyEmailToken,
     bootstrapInitialAdmin,
     acceptInvitation,
     registerAccount,
@@ -3068,6 +3410,7 @@ export function FocusAppProvider({ children }: { children: React.ReactNode }) {
     registerWithOrgAccessCode,
     switchRole,
     signOut,
+    signOutAllDevices,
     updatePreferences,
     markNotificationRead,
     startFocus,
@@ -3096,6 +3439,11 @@ export function FocusAppProvider({ children }: { children: React.ReactNode }) {
     deleteGoal,
     createStoreItem,
     updateStoreItem,
+    setBenefitOwnerApproval,
+    createRewardCategory,
+    updateRewardCategory,
+    deleteRewardCategory,
+    fetchBenefitsAnalytics,
     replaceStoreItem,
     bulkUpdateStoreItems,
     deleteStoreItem,
@@ -3125,6 +3473,10 @@ export function FocusAppProvider({ children }: { children: React.ReactNode }) {
     revokeOrgAdminAccess,
     updatePlatformSettings,
     upsertPlatformPlan,
+    fetchGlobalFinancials,
+    createPlatformOrganization,
+    updatePlatformOrganizationCommercial,
+    updatePlatformBusinessOwner,
     createBusinessOnboardingInvite,
     revokeBusinessOnboardingInvite,
     regenerateBusinessOnboardingInvite,

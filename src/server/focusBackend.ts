@@ -1,11 +1,14 @@
 import crypto from 'node:crypto';
 import {
+  buildTotpUri,
   decryptOpaqueSecret,
   encryptOpaqueSecret,
   generateId,
+  generateMfaBackupCodes,
   generateNumericCode,
   generateOpaqueToken,
   generateReadableAccessCode,
+  generateTotpSecret,
   hashOpaqueSecret,
   hashPassword,
   isDevPreviewAuthEnabled,
@@ -14,7 +17,22 @@ import {
   validatePasswordStrength,
   verifyOpaqueSecret,
   verifyPassword,
+  verifyTotpCode,
 } from './authCrypto.ts';
+import {
+  getEmailServiceStatus,
+  sendTransactionalEmail,
+  type EmailDeliveryResult,
+  type TransactionalEmailType,
+} from './emailService.ts';
+import {
+  computeNextRetryIso,
+  getPaymentGatewayStatus,
+  isPaymentGatewayStrictMode,
+  PAYMENT_RETRY_SCHEDULE_DAYS,
+  type VerifiedWebhookEvent,
+} from './paymentGateway.ts';
+import { inspectPostgresMigrationReadiness } from './pgMigrationReadiness.ts';
 import type { JsonFileDatabase } from './persistentStore.ts';
 import {
   createDefaultSchoolGeofenceConfig,
@@ -24,6 +42,8 @@ import {
   ALL_BUSINESS_ADMIN_PERMISSIONS,
   ALL_GRANULAR_PERMISSIONS,
   DEFAULT_BUSINESS_ADMIN_PERMISSIONS,
+  DEFAULT_ENTERPRISE_BENEFIT_CATEGORIES,
+  OWNER_APPROVAL_REQUIRED_CATEGORIES,
   PERMISSION_TEMPLATES,
   ROLE_DEFAULT_GRANULAR_PERMISSIONS,
   type AdminPermissionKey,
@@ -34,6 +54,8 @@ import {
   type AnalyticsInsight,
   type AppRole,
   type AuditLogRecord,
+  type BenefitFundingType,
+  type BenefitsAnalyticsSummary,
   type BusinessOnboardingInviteRecord,
   type BusinessOnboardingInviteSummary,
   type BusinessPlanOption,
@@ -50,6 +72,7 @@ import {
   type FocusInterruptionRecord,
   type FocusSessionMode,
   type FocusSessionRecord,
+  type GlobalFinancialDashboardPayload,
   type GoalRecord,
   type GranularPermissionKey,
   type InvitationRecord,
@@ -65,10 +88,14 @@ import {
   type OrganizationRecord,
   type OrganizationRewardBudgetConfig,
   type PersonalAnalyticsSummary,
+  type PlatformBusinessOwnerItem,
   type PlatformPlanConfigRecord,
   type PlatformSettingsRecord,
   type RedemptionRecord,
   type RedemptionStatus,
+  type RevenueByPlanItem,
+  type RevenuePerOrganizationItem,
+  type RewardCategoryRecord,
   type RewardStoreItemRecord,
   type SchoolGeofenceConfig,
   type SchoolGpsEventRecord,
@@ -102,6 +129,23 @@ import {
   type WorkScheduleConfig,
 } from './types.ts';
 
+export const OFFICIAL_ROOT_PLATFORM_OWNER_EMAIL = 'noamiosefi@gmail.com';
+
+export function getOfficialRootOwnerEmail(): string {
+  return (
+    process.env.ROOT_PLATFORM_OWNER_EMAIL ||
+    process.env.ROOT_SUPER_ADMIN_EMAIL ||
+    OFFICIAL_ROOT_PLATFORM_OWNER_EMAIL
+  )
+    .trim()
+    .toLowerCase();
+}
+
+function isReservedRootOwnerEmail(email: string): boolean {
+  const clean = email.trim().toLowerCase();
+  return clean === OFFICIAL_ROOT_PLATFORM_OWNER_EMAIL || clean === getOfficialRootOwnerEmail();
+}
+
 const VALID_APP_ROLES = new Set<AppRole>([
   'school:student',
   'school:teacher',
@@ -116,7 +160,12 @@ const VALID_APP_ROLES = new Set<AppRole>([
   'platform:platform_admin',
 ]);
 
-const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7;
+const STANDARD_SESSION_TTL_SECONDS = 60 * 60 * 8; // 8 hours when Remember Me is disabled
+const REMEMBER_ME_SLIDING_TTL_SECONDS = 60 * 60 * 24 * 14; // 14-day sliding window when Remember Me is enabled
+const REMEMBER_ME_MAX_ABSOLUTE_TTL_SECONDS = 60 * 60 * 24 * 30; // 30-day hard cap
+const ROOT_REMEMBER_ME_SLIDING_TTL_SECONDS = 60 * 60 * 24 * 7; // Stricter 7-day sliding window for Root Platform Owner
+const ROOT_REMEMBER_ME_MAX_ABSOLUTE_TTL_SECONDS = 60 * 60 * 24 * 14; // Stricter 14-day hard cap for Root Platform Owner
+const SESSION_RENEWAL_MIN_INTERVAL_MS = 60 * 60 * 1000; // Refresh sliding expiry at most once per hour
 const INVITATION_TTL_MS = 72 * 60 * 60 * 1000;
 const PASSWORD_RESET_TTL_MS = 15 * 60 * 1000;
 const PASSWORD_RESET_MAX_ATTEMPTS = 5;
@@ -395,14 +444,21 @@ function computeEffectiveUserPermissions(user: UserAccountRecord): EffectivePerm
 }
 
 function hasGranularPermission(user: UserAccountRecord, permission: GranularPermissionKey): boolean {
-  if (user.role === 'platform:platform_admin' || user.role === 'work:owner' || user.role === 'school:admin') {
+  // Strict Privacy Wall: Platform Owner does NOT inherit customer organization operational permissions
+  if (user.role === 'platform:platform_admin') {
+    return false;
+  }
+  if (user.role === 'work:owner' || user.role === 'school:admin') {
     return true;
   }
   return computeEffectiveUserPermissions(user).effective.includes(permission);
 }
 
 function getEffectiveOrgAdminPermissions(user: UserAccountRecord): AdminPermissionKey[] {
-  if (user.role === 'platform:platform_admin' || user.role === 'work:owner' || user.role === 'school:admin') {
+  if (user.role === 'platform:platform_admin') {
+    return [];
+  }
+  if (user.role === 'work:owner' || user.role === 'school:admin') {
     return [...ALL_BUSINESS_ADMIN_PERMISSIONS];
   }
   if (user.role === 'work:admin') {
@@ -418,7 +474,11 @@ function getEffectiveOrgAdminPermissions(user: UserAccountRecord): AdminPermissi
 }
 
 function hasOrgAdminPermission(user: UserAccountRecord, permission: AdminPermissionKey): boolean {
-  if (user.role === 'platform:platform_admin' || user.role === 'work:owner' || user.role === 'school:admin') {
+  // Strict Privacy Wall: Platform Owner does NOT hold customer organization operational permissions
+  if (user.role === 'platform:platform_admin') {
+    return false;
+  }
+  if (user.role === 'work:owner' || user.role === 'school:admin') {
     return true;
   }
   const resolved = computeEffectiveUserPermissions(user).effective;
@@ -464,6 +524,8 @@ export interface SanitizedUser {
   structureId?: string;
   status: UserAccountRecord['status'];
   mustSetPassword?: boolean;
+  emailVerified?: boolean;
+  mfaEnabled?: boolean;
   coinsBalance: number;
   lifetimeCoinsEarned: number;
   streakDays: number;
@@ -503,6 +565,8 @@ export function sanitizeUser(user: UserAccountRecord): SanitizedUser {
     structureId: user.structureId,
     status: user.status,
     mustSetPassword: user.mustSetPassword || undefined,
+    emailVerified: Boolean(user.emailVerified),
+    mfaEnabled: Boolean(user.mfaEnabled),
     coinsBalance: user.coinsBalance,
     lifetimeCoinsEarned: user.lifetimeCoinsEarned,
     streakDays: user.streakDays,
@@ -530,40 +594,120 @@ function computeLevel(xpPoints: number): number {
 }
 
 const DEFAULT_REWARD_CATEGORY_IMAGES: Record<string, string> = {
-  Products: '/src/assets/images/store_stationery_kit_1795647459794.jpg',
-  Services: '/src/assets/images/store_wellness_kit_1795647460616.jpg',
-  Discounts: '/src/assets/images/store_giftcard_voucher_1795648944788.jpg',
-  Vouchers: '/src/assets/images/store_giftcard_voucher_1795648944788.jpg',
-  Hardware: '/src/assets/images/store_headphones_focus_1795647459467.jpg',
-  Technology: '/src/assets/images/store_headphones_focus_1795647459467.jpg',
-  'Tech Accessories': '/src/assets/images/store_headphones_focus_1795647459467.jpg',
-  'Audio & Earbuds': '/src/assets/images/store_wireless_earbuds_1795650202694.jpg',
-  'Cafe & Dining': '/src/assets/images/store_espresso_voucher_1795647459822.jpg',
-  'Food & Restaurants': '/src/assets/images/store_restaurant_voucher_1795650203680.jpg',
-  'Restaurants & Dining': '/src/assets/images/store_restaurant_voucher_1795650203680.jpg',
-  'Study Perks': '/src/assets/images/store_stationery_kit_1795647459794.jpg',
-  'School Privileges': '/src/assets/images/store_school_privilege_1795650204744.jpg',
-  'School Events': '/src/assets/images/store_cinema_experience_1795648946121.jpg',
-  'Exclusive School Rewards': '/src/assets/images/store_school_privilege_1795650204744.jpg',
-  Workspace: '/src/assets/images/store_ergonomic_lamp_1795647461038.jpg',
-  Wellness: '/src/assets/images/store_wellness_kit_1795647460616.jpg',
-  Experiences: '/src/assets/images/store_ergonomic_lamp_1795647461038.jpg',
-  'Experiences & Activities': '/src/assets/images/store_ergonomic_lamp_1795647461038.jpg',
-  'Gift Cards': '/src/assets/images/store_giftcard_voucher_1795648944788.jpg',
-  'Shopping Vouchers': '/src/assets/images/store_giftcard_voucher_1795648944788.jpg',
-  'Cinema & Entertainment': '/src/assets/images/store_cinema_experience_1795648946121.jpg',
-  'Gaming & Digital': '/src/assets/images/store_gaming_gear_1795648946158.jpg',
-  'Sports & Leisure': '/src/assets/images/store_sports_leisure_1795648945414.jpg',
-  'Sports & Football': '/src/assets/images/store_football_experience_1795650203575.jpg',
-  'Achievement Rewards': '/src/assets/images/store_stationery_kit_1795647459794.jpg',
+  'Financial Incentives': '/src/assets/images/benefit_financial_incentive_1796228554208.jpg',
+  'Food & Dining': '/src/assets/images/reward_fine_dining_experience_1796230423057.jpg',
+  'Time & Flexibility': '/src/assets/images/benefit_time_flexibility_1796228555709.jpg',
+  'Wellness & Lifestyle': '/src/assets/images/reward_wellness_spa_fitness_1796230424162.jpg',
+  'Technology & Equipment': '/src/assets/images/reward_technology_audio_watch_1796230423666.jpg',
+  'Professional Development': '/src/assets/images/benefit_prof_development_1796228556571.jpg',
+  'Premium Experiences': '/src/assets/images/benefit_premium_experience_1796228556745.jpg',
+  'Recognition & Team Benefits': '/src/assets/images/reward_gift_cards_premium_1796230420414.jpg',
+  Products: '/src/assets/images/reward_tech_tablet_workspace_1796230427247.jpg',
+  Services: '/src/assets/images/reward_wellness_spa_fitness_1796230424162.jpg',
+  Discounts: '/src/assets/images/reward_gift_cards_premium_1796230420414.jpg',
+  Vouchers: '/src/assets/images/reward_gift_cards_premium_1796230420414.jpg',
+  Hardware: '/src/assets/images/reward_technology_audio_watch_1796230423666.jpg',
+  Technology: '/src/assets/images/reward_technology_audio_watch_1796230423666.jpg',
+  'Tech Accessories': '/src/assets/images/reward_technology_audio_watch_1796230423666.jpg',
+  'Audio & Earbuds': '/src/assets/images/reward_technology_audio_watch_1796230423666.jpg',
+  'Cafe & Dining': '/src/assets/images/reward_fine_dining_experience_1796230423057.jpg',
+  'Food & Restaurants': '/src/assets/images/reward_fine_dining_experience_1796230423057.jpg',
+  'Restaurants & Dining': '/src/assets/images/reward_fine_dining_experience_1796230423057.jpg',
+  'Study Perks': '/src/assets/images/benefit_prof_development_1796228556571.jpg',
+  'School Privileges': '/src/assets/images/benefit_time_flexibility_1796228555709.jpg',
+  'School Events': '/src/assets/images/benefit_premium_experience_1796228556745.jpg',
+  'Exclusive School Rewards': '/src/assets/images/benefit_time_flexibility_1796228555709.jpg',
+  Workspace: '/src/assets/images/reward_tech_tablet_workspace_1796230427247.jpg',
+  Wellness: '/src/assets/images/reward_wellness_spa_fitness_1796230424162.jpg',
+  Experiences: '/src/assets/images/benefit_premium_experience_1796228556745.jpg',
+  'Experiences & Activities': '/src/assets/images/benefit_premium_experience_1796228556745.jpg',
+  'Gift Cards': '/src/assets/images/reward_gift_cards_premium_1796230420414.jpg',
+  'Shopping Vouchers': '/src/assets/images/reward_gift_cards_premium_1796230420414.jpg',
+  'Cinema & Entertainment': '/src/assets/images/benefit_premium_experience_1796228556745.jpg',
+  'Gaming & Digital': '/src/assets/images/reward_technology_audio_watch_1796230423666.jpg',
+  'Sports & Leisure': '/src/assets/images/reward_wellness_spa_fitness_1796230424162.jpg',
+  'Sports & Football': '/src/assets/images/benefit_premium_experience_1796228556745.jpg',
+  'Achievement Rewards': '/src/assets/images/benefit_financial_incentive_1796228554208.jpg',
 };
+
+function sanitizeBenefitFundingType(
+  raw: unknown,
+  category: string,
+  providerType?: RewardStoreItemRecord['providerType']
+): BenefitFundingType {
+  if (
+    raw === 'employer_funded' ||
+    raw === 'third_party_voucher' ||
+    raw === 'non_monetary_privilege'
+  ) {
+    return raw;
+  }
+  const tpl = DEFAULT_ENTERPRISE_BENEFIT_CATEGORIES.find(
+    (c) => c.name.toLowerCase() === category.trim().toLowerCase()
+  );
+  if (tpl) return tpl.defaultBenefitType;
+  if (providerType === 'external_partner' || providerType === 'demo_preview') {
+    return 'third_party_voucher';
+  }
+  return 'non_monetary_privilege';
+}
+
+function itemRequiresOwnerApproval(item: Pick<RewardStoreItemRecord, 'benefitType' | 'category'>): boolean {
+  return (
+    item.benefitType === 'employer_funded' ||
+    OWNER_APPROVAL_REQUIRED_CATEGORIES.has(item.category)
+  );
+}
+
+function isBenefitOwnerApprovedForClaim(item: RewardStoreItemRecord): boolean {
+  if (!itemRequiresOwnerApproval(item)) return true;
+  return item.employerApproved !== false;
+}
+
+function slugifyCategoryName(name: string): string {
+  return name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9\u0590-\u05FF\u10A0-\u10FF]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64) || `category-${crypto.randomBytes(3).toString('hex')}`;
+}
+
+function buildDefaultCategoriesForOrg(organizationId: string, nowIso: string): RewardCategoryRecord[] {
+  return DEFAULT_ENTERPRISE_BENEFIT_CATEGORIES.map((tpl) => ({
+    id: `cat-${organizationId}-${tpl.slug}`,
+    organizationId,
+    slug: tpl.slug,
+    name: tpl.name,
+    description: tpl.description,
+    defaultImageUrl: tpl.defaultImageUrl,
+    isDefault: true,
+    active: true,
+    sortOrder: tpl.sortOrder,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  }));
+}
+
+function getOrgRewardCategoriesView(
+  db: FocusDatabaseSchema,
+  organizationId: string
+): RewardCategoryRecord[] {
+  const existing = (db.rewardCategories ?? []).filter(
+    (c) => c.organizationId === organizationId
+  );
+  if (existing.length > 0) {
+    return [...existing].sort((a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name));
+  }
+  return buildDefaultCategoriesForOrg(organizationId, new Date().toISOString());
+}
 
 function sanitizeRewardImageUrl(rawUrl: string | undefined, category: string): string {
   const trimmed = (rawUrl ?? '').trim();
   if (!trimmed) {
     return (
       DEFAULT_REWARD_CATEGORY_IMAGES[category] ??
-      '/src/assets/images/store_stationery_kit_1795647459794.jpg'
+      '/src/assets/images/reward_gift_cards_premium_1796230420414.jpg'
     );
   }
   if (trimmed.length > 3_500_000) {
@@ -615,6 +759,14 @@ function isRewardClassroomMatch(item: RewardStoreItemRecord, user: UserAccountRe
   return true;
 }
 
+function isRewardUserMatch(item: RewardStoreItemRecord, user: UserAccountRecord): boolean {
+  if (!item.allowedUserIds || item.allowedUserIds.length === 0) return true;
+  if (user.role === 'school:student' || user.role === 'work:employee' || user.role === 'work:customer') {
+    return item.allowedUserIds.includes(user.id);
+  }
+  return true;
+}
+
 function isRewardAvailableNow(item: RewardStoreItemRecord): boolean {
   if (!item.availableFrom) return true;
   const raw = item.availableFrom.trim();
@@ -633,7 +785,9 @@ function isRewardVisibleToMember(item: RewardStoreItemRecord, user: UserAccountR
     !isRewardExpired(item) &&
     isRewardAvailableNow(item) &&
     isRewardAudienceMatch(item, user) &&
-    isRewardClassroomMatch(item, user)
+    isRewardClassroomMatch(item, user) &&
+    isRewardUserMatch(item, user) &&
+    isBenefitOwnerApprovedForClaim(item)
   );
 }
 
@@ -761,7 +915,15 @@ function appendLedger(
 function getEffectiveOrgId(actor: UserAccountRecord, requestedOrgId?: string): string {
   const cleanRequested = requestedOrgId?.trim();
   if (actor.role === 'platform:platform_admin') {
-    return cleanRequested || actor.organizationId;
+    // Strict Privacy Wall: Platform Owner cannot impersonate or browse customer tenant operational workspaces
+    if (cleanRequested && cleanRequested !== actor.organizationId) {
+      throw new ApiHttpError(
+        403,
+        'PLATFORM_PRIVACY_BOUNDARY_DENIED',
+        'Platform Owner cannot access customer organization operational workspaces. Use commercial platform management endpoints instead.'
+      );
+    }
+    return actor.organizationId;
   }
   if (cleanRequested && cleanRequested !== actor.organizationId) {
     throw new ApiHttpError(
@@ -1216,8 +1378,7 @@ function isFullOrgAdmin(role: AppRole): boolean {
   return (
     role === 'school:admin' ||
     role === 'work:admin' ||
-    role === 'work:owner' ||
-    role === 'platform:platform_admin'
+    role === 'work:owner'
   );
 }
 
@@ -1768,8 +1929,24 @@ export class FocusBackendService {
   private readonly tenantIndexes = new Map<string, OrganizationTenantIndex>();
   private readonly subdomainToOrgId = new Map<string, string>();
 
-  constructor(store: JsonFileDatabase<FocusDatabaseSchema>) {
+  private readonly emailDispatcher: (params: {
+    to: string;
+    type: TransactionalEmailType;
+    variables: Record<string, string>;
+  }) => Promise<EmailDeliveryResult>;
+
+  constructor(
+    store: JsonFileDatabase<FocusDatabaseSchema>,
+    options?: {
+      emailDispatcher?: (params: {
+        to: string;
+        type: TransactionalEmailType;
+        variables: Record<string, string>;
+      }) => Promise<EmailDeliveryResult>;
+    }
+  ) {
     this.store = store;
+    this.emailDispatcher = options?.emailDispatcher ?? sendTransactionalEmail;
     this.syncCuratedCatalogDefaults();
     this.migrateEnterpriseCollections();
     this.rebuildTenantIndexes(this.store.read());
@@ -1779,6 +1956,8 @@ export class FocusBackendService {
     if (!Array.isArray(db.sessions)) db.sessions = [];
     if (!Array.isArray(db.invitations)) db.invitations = [];
     if (!Array.isArray(db.passwordResets)) db.passwordResets = [];
+    if (!Array.isArray(db.emailVerifications)) db.emailVerifications = [];
+    if (!Array.isArray(db.processedWebhookEvents)) db.processedWebhookEvents = [];
     if (!Array.isArray(db.auditLogs)) db.auditLogs = [];
     if (!Array.isArray(db.businessOnboardingInvites)) db.businessOnboardingInvites = [];
     if (!Array.isArray(db.orgAccessCodes)) db.orgAccessCodes = [];
@@ -1851,6 +2030,23 @@ export class FocusBackendService {
     throw new ApiHttpError(status, code, message);
   }
 
+  private assertNotPlatformOwnerOnCustomerOps(
+    actor: UserAccountRecord,
+    resourceLabel: string,
+    targetId?: string
+  ): void {
+    if (isPlatformAdmin(actor.role)) {
+      this.failAuthz(
+        actor.id,
+        403,
+        'PLATFORM_PRIVACY_BOUNDARY_DENIED',
+        `Customer operational data privacy boundary: Platform Owner cannot access ${resourceLabel}.`,
+        targetId,
+        { resource: resourceLabel, boundary: 'platform_owner_privacy_wall' }
+      );
+    }
+  }
+
   private resolveEffectiveOrgIdChecked(actor: UserAccountRecord, requestedOrgId?: string): string {
     try {
       return getEffectiveOrgId(actor, requestedOrgId);
@@ -1860,6 +2056,14 @@ export class FocusBackendService {
           actor.id,
           'SECURITY_CROSS_ORG_DENIED',
           `Blocked cross-organization access attempt toward ${requestedOrgId}`,
+          requestedOrgId,
+          { requestedOrgId: String(requestedOrgId ?? ''), actorOrgId: actor.organizationId }
+        );
+      } else if (err instanceof ApiHttpError && err.code === 'PLATFORM_PRIVACY_BOUNDARY_DENIED') {
+        this.recordSecurityDenial(
+          actor.id,
+          'SECURITY_PLATFORM_PRIVACY_DENIED',
+          `Blocked Platform Owner attempt to access customer operational org ${requestedOrgId}`,
           requestedOrgId,
           { requestedOrgId: String(requestedOrgId ?? ''), actorOrgId: actor.organizationId }
         );
@@ -1942,8 +2146,14 @@ export class FocusBackendService {
       .filter((u) => u.role === 'platform:platform_admin')
       .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
 
-    const configuredRootEmail = process.env.ROOT_SUPER_ADMIN_EMAIL?.trim().toLowerCase();
+    const configuredRootEmail = getOfficialRootOwnerEmail();
+    const configuredRootPassword = process.env.ROOT_PLATFORM_OWNER_PASSWORD?.trim();
     const hasRootFlag = db.users.some((u) => u.role === 'platform:platform_admin' && u.isRootSuperAdmin);
+    const needsEnvRootProvision =
+      Boolean(configuredRootPassword) &&
+      validatePasswordStrength(configuredRootPassword ?? '').valid &&
+      superAdmins.length === 0 &&
+      !db.users.some((u) => u.email.toLowerCase() === configuredRootEmail);
     const needsRootAssign = superAdmins.length > 0 && !hasRootFlag;
     const needsAdminPermBackfill = db.users.some(
       (u) => u.role === 'work:admin' && !Array.isArray(u.adminPermissions)
@@ -1951,6 +2161,7 @@ export class FocusBackendService {
     const needsInviteStatus = (db.invitations ?? []).some((inv) => !inv.status);
     const needsPlatformConfig =
       !db.platformSettings ||
+      !db.platformSettings.officialRootOwnerEmail ||
       db.platformSettings.trialEnabled === undefined ||
       db.platformSettings.allowManagerToAdminPromotion === undefined ||
       !Array.isArray(db.platformPlans) ||
@@ -1963,6 +2174,7 @@ export class FocusBackendService {
     );
 
     if (
+      !needsEnvRootProvision &&
       !needsRootAssign &&
       !needsAdminPermBackfill &&
       !needsInviteStatus &&
@@ -1975,6 +2187,100 @@ export class FocusBackendService {
 
     this.store.update((draft) => {
       this.ensureSecurityCollections(draft);
+
+      // 0. Server-side secure provisioning of official Root Platform Owner via env secret
+      if (
+        configuredRootPassword &&
+        validatePasswordStrength(configuredRootPassword).valid &&
+        !draft.users.some((u) => u.role === 'platform:platform_admin' && u.isRootSuperAdmin) &&
+        !draft.users.some((u) => u.email.toLowerCase() === configuredRootEmail)
+      ) {
+        const nowIso = new Date().toISOString();
+        const rootOrgId = 'platform-root';
+        if (!draft.organizations.some((o) => o.id === rootOrgId)) {
+          draft.organizations.push({
+            id: rootOrgId,
+            domain: 'work',
+            ageGroupTier: 'university_adult',
+            name: 'FOCUS Platform Governance',
+            tagline: 'Root Platform Administration Anchor',
+            countryCode: 'US',
+            currency: 'USD',
+            timezone: 'UTC',
+            brandAccent: '#D4AF37',
+            subscriptionPlan: 'Platform Root',
+            subscriptionStatus: 'active',
+            accessBlocked: false,
+            adminName: 'Root Platform Owner',
+            adminEmail: configuredRootEmail,
+            contactPhone: '',
+            monthlyPriceEstimate: 0,
+            seatLimit: 10,
+            pointsConfig: {
+              pointsPerMinute: 1,
+              dailyGoalBonus: 0,
+              welcomeBonus: 0,
+              requireReasonOnDeduct: true,
+            },
+            securityConfig: {
+              allowSelfRegistration: false,
+              sessionLockEnforced: true,
+              strictPrivacyD308: true,
+            },
+            featuresConfig: {
+              streaksEnabled: false,
+              requireTaskApproval: false,
+              allowGroupTasks: false,
+            },
+            interruptionPolicy: {
+              mode: 'pause_and_register',
+              gracePeriodSeconds: 5,
+              maxInterruptionsPerSession: 3,
+              autoCloseOnExceeded: false,
+            },
+            createdAt: nowIso,
+          });
+        }
+        const rootAccount: UserAccountRecord = {
+          id: generateId('usr'),
+          email: configuredRootEmail,
+          passwordHash: hashPassword(configuredRootPassword),
+          displayName: 'Root Platform Owner',
+          domain: 'platform',
+          organizationId: rootOrgId,
+          role: 'platform:platform_admin',
+          isRootSuperAdmin: true,
+          status: 'active',
+          mustSetPassword: false,
+          coinsBalance: 0,
+          lifetimeCoinsEarned: 0,
+          streakDays: 0,
+          todayFocusedMinutes: 0,
+          weeklyFocusedMinutes: 0,
+          monthlyFocusedMinutes: 0,
+          xpPoints: 0,
+          level: 1,
+          preferences: {
+            dailyGoalMinutes: 60,
+            weeklyGoalMinutes: 300,
+            gentleBreakReminder: true,
+            dailyGoalCelebration: false,
+            weeklyDigestSummary: true,
+            calmVisualDefault: false,
+          },
+          createdAt: nowIso,
+        };
+        draft.users.push(rootAccount);
+        appendAudit(
+          draft,
+          rootAccount,
+          'PLATFORM_ROOT_OWNER_PROVISIONED',
+          `Provisioned official Root Platform Owner (${configuredRootEmail}) via secure server-side configuration`,
+          rootOrgId,
+          rootAccount.id,
+          { resourceType: 'super_admin' }
+        );
+      }
 
       // 1. Identify and permanently anchor Original Root Super Admin without resetting anything
       const draftSupers = draft.users
@@ -1994,8 +2300,9 @@ export class FocusBackendService {
         draft.platformSettings = {
           schemaVersion: 3,
           rootSuperAdminUserId: rootUser?.id,
+          officialRootOwnerEmail: configuredRootEmail,
           platformName: 'FOCUS Rewards Enterprise',
-          supportEmail: rootUser?.email ?? 'support@focusrewards.app',
+          supportEmail: rootUser?.email ?? configuredRootEmail,
           allowAdditionalSuperAdmins: true,
           requireStepUpForSensitiveActions: true,
           defaultSeatLimit: 100,
@@ -2005,9 +2312,23 @@ export class FocusBackendService {
           trialDefaultPlanTier: 'growth',
           trialSeatLimit: 25,
           allowManagerToAdminPromotion: true,
+          defaultLanguage: 'en',
+          allowSelfServeSignup: true,
+          requireEmailVerification: false,
+          mfaPolicy: 'recommended',
+          dataRetentionDays: 365,
+          featureControls: {
+            freeTrialSignup: true,
+            employeeSelfRewards: true,
+            customBranding: true,
+            apiWebhooks: false,
+          },
           lastMigratedAt: new Date().toISOString(),
         };
       } else {
+        if (!draft.platformSettings.officialRootOwnerEmail) {
+          draft.platformSettings.officialRootOwnerEmail = configuredRootEmail;
+        }
         if (!draft.platformSettings.rootSuperAdminUserId && rootUser?.id) {
           draft.platformSettings.rootSuperAdminUserId = rootUser.id;
         }
@@ -2019,6 +2340,18 @@ export class FocusBackendService {
         if (draft.platformSettings.trialDefaultPlanTier === undefined) draft.platformSettings.trialDefaultPlanTier = 'growth';
         if (draft.platformSettings.trialSeatLimit === undefined) draft.platformSettings.trialSeatLimit = 25;
         if (draft.platformSettings.allowManagerToAdminPromotion === undefined) draft.platformSettings.allowManagerToAdminPromotion = true;
+        if (!draft.platformSettings.defaultLanguage) draft.platformSettings.defaultLanguage = 'en';
+        if (draft.platformSettings.allowSelfServeSignup === undefined) draft.platformSettings.allowSelfServeSignup = true;
+        if (!draft.platformSettings.mfaPolicy) draft.platformSettings.mfaPolicy = 'recommended';
+        if (!draft.platformSettings.dataRetentionDays) draft.platformSettings.dataRetentionDays = 365;
+        if (!draft.platformSettings.featureControls) {
+          draft.platformSettings.featureControls = {
+            freeTrialSignup: true,
+            employeeSelfRewards: true,
+            customBranding: true,
+            apiWebhooks: false,
+          };
+        }
         draft.platformSettings.lastMigratedAt = new Date().toISOString();
       }
 
@@ -2076,12 +2409,35 @@ export class FocusBackendService {
 
   private issueServerSession(
     db: FocusDatabaseSchema,
-    user: UserAccountRecord
-  ): { sid: string; token: string } {
+    user: UserAccountRecord,
+    options?: { rememberMe?: boolean }
+  ): {
+    sid: string;
+    token: string;
+    rememberMe: boolean;
+    expiresAt: string;
+    absoluteExpiresAt: string;
+    cookieMaxAgeSeconds?: number;
+  } {
     this.ensureSecurityCollections(db);
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
-    const expiresIso = new Date(nowMs + SESSION_TTL_SECONDS * 1000).toISOString();
+    const rememberMe = Boolean(options?.rememberMe);
+    const isRootPlatform = user.role === 'platform:platform_admin';
+
+    const slidingTtlSeconds = rememberMe
+      ? isRootPlatform
+        ? ROOT_REMEMBER_ME_SLIDING_TTL_SECONDS
+        : REMEMBER_ME_SLIDING_TTL_SECONDS
+      : STANDARD_SESSION_TTL_SECONDS;
+    const absoluteTtlSeconds = rememberMe
+      ? isRootPlatform
+        ? ROOT_REMEMBER_ME_MAX_ABSOLUTE_TTL_SECONDS
+        : REMEMBER_ME_MAX_ABSOLUTE_TTL_SECONDS
+      : STANDARD_SESSION_TTL_SECONDS;
+
+    const expiresIso = new Date(nowMs + slidingTtlSeconds * 1000).toISOString();
+    const absoluteExpiresIso = new Date(nowMs + absoluteTtlSeconds * 1000).toISOString();
     const sid = generateId('ses');
 
     // Prune expired or old revoked sessions to keep the store bounded
@@ -2097,8 +2453,11 @@ export class FocusBackendService {
       organizationId: user.organizationId,
       domain: user.domain,
       role: user.role,
+      rememberMe,
       createdAt: nowIso,
       expiresAt: expiresIso,
+      absoluteExpiresAt: absoluteExpiresIso,
+      renewedAt: nowIso,
       lastSeenAt: nowIso,
     };
     db.sessions!.unshift(sessionRecord);
@@ -2111,9 +2470,16 @@ export class FocusBackendService {
         domain: user.domain,
         role: user.role,
       },
-      SESSION_TTL_SECONDS
+      slidingTtlSeconds
     );
-    return { sid, token };
+    return {
+      sid,
+      token,
+      rememberMe,
+      expiresAt: expiresIso,
+      absoluteExpiresAt: absoluteExpiresIso,
+      cookieMaxAgeSeconds: rememberMe ? slidingTtlSeconds : undefined,
+    };
   }
 
   private revokeUserSessions(db: FocusDatabaseSchema, userId: string, reason: string): void {
@@ -2555,11 +2921,25 @@ export class FocusBackendService {
       );
     }
     const session = (db.sessions ?? []).find((s) => s.id === sid && s.userId === userId);
-    if (!session || session.revokedAt || Date.parse(session.expiresAt) <= Date.now()) {
+    if (!session || session.revokedAt) {
       throw new ApiHttpError(
         401,
         'SESSION_REVOKED',
-        'Your session has expired or been revoked. Please sign in again.'
+        'Your session has been revoked. Please sign in again.'
+      );
+    }
+    const nowMs = Date.now();
+    const expiresMs = Date.parse(session.expiresAt);
+    const absMs = session.absoluteExpiresAt ? Date.parse(session.absoluteExpiresAt) : NaN;
+    if (
+      !Number.isFinite(expiresMs) ||
+      expiresMs <= nowMs ||
+      (Number.isFinite(absMs) && absMs <= nowMs)
+    ) {
+      throw new ApiHttpError(
+        401,
+        'SESSION_EXPIRED',
+        'Your session has expired. Please sign in again.'
       );
     }
     const actor = db.users.find((u) => u.id === userId);
@@ -2583,7 +2963,100 @@ export class FocusBackendService {
         'Account role or organization changed; please sign in again.'
       );
     }
-    assertOrganizationAccessAllowed(db, actor, Date.now(), options);
+    assertOrganizationAccessAllowed(db, actor, nowMs, options);
+  }
+
+  async restoreAndRenewSession(
+    userId: string,
+    sid: string,
+    currentToken: string
+  ): Promise<{
+    token: string;
+    renewed: boolean;
+    rememberMe: boolean;
+    expiresAt: string;
+    cookieMaxAgeSeconds?: number;
+    workspace: ReturnType<FocusBackendService['getWorkspaceForUser']>;
+  }> {
+    this.assertSessionPermitted(userId, sid, { allowBillingRecovery: true });
+
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    let finalToken = currentToken;
+    let renewed = false;
+    let rememberMe = false;
+    let finalExpiresAt = nowIso;
+    let cookieMaxAgeSeconds: number | undefined;
+
+    await this.store.update((db) => {
+      const session = (db.sessions ?? []).find((s) => s.id === sid && s.userId === userId);
+      const actor = db.users.find((u) => u.id === userId);
+      if (!session || !actor) return;
+      session.lastSeenAt = nowIso;
+      rememberMe = Boolean(session.rememberMe);
+      finalExpiresAt = session.expiresAt;
+
+      if (rememberMe) {
+        const isRootPlatform = actor.role === 'platform:platform_admin';
+        const slidingTtlSeconds = isRootPlatform
+          ? ROOT_REMEMBER_ME_SLIDING_TTL_SECONDS
+          : REMEMBER_ME_SLIDING_TTL_SECONDS;
+        const absFallbackMs =
+          Date.parse(session.createdAt) +
+          (isRootPlatform
+            ? ROOT_REMEMBER_ME_MAX_ABSOLUTE_TTL_SECONDS
+            : REMEMBER_ME_MAX_ABSOLUTE_TTL_SECONDS) *
+            1000;
+        const absCapMs = session.absoluteExpiresAt
+          ? Math.min(Date.parse(session.absoluteExpiresAt), absFallbackMs)
+          : absFallbackMs;
+        if (!session.absoluteExpiresAt) {
+          session.absoluteExpiresAt = new Date(absCapMs).toISOString();
+        }
+
+        const lastRenewMs = Date.parse(session.renewedAt ?? session.createdAt);
+        const remainingToCapSeconds = Math.floor((absCapMs - nowMs) / 1000);
+        if (
+          remainingToCapSeconds > 60 &&
+          (!Number.isFinite(lastRenewMs) || nowMs - lastRenewMs >= SESSION_RENEWAL_MIN_INTERVAL_MS)
+        ) {
+          const nextTtlSeconds = Math.min(slidingTtlSeconds, remainingToCapSeconds);
+          const nextExpiresIso = new Date(nowMs + nextTtlSeconds * 1000).toISOString();
+          session.expiresAt = nextExpiresIso;
+          session.renewedAt = nowIso;
+          finalExpiresAt = nextExpiresIso;
+          cookieMaxAgeSeconds = nextTtlSeconds;
+          finalToken = signAuthToken(
+            {
+              sid: session.id,
+              userId: actor.id,
+              organizationId: actor.organizationId,
+              domain: actor.domain,
+              role: actor.role,
+            },
+            nextTtlSeconds
+          );
+          renewed = true;
+        } else {
+          cookieMaxAgeSeconds = Math.max(
+            0,
+            Math.floor((Date.parse(session.expiresAt) - nowMs) / 1000)
+          );
+        }
+      }
+    });
+
+    const workspace = this.getWorkspaceForUser(userId, undefined, {
+      allowBillingRecovery: true,
+    });
+    return {
+      token: finalToken,
+      renewed,
+      rememberMe,
+      expiresAt: finalExpiresAt,
+      cookieMaxAgeSeconds,
+      workspace,
+    };
   }
 
   async logoutSession(sid: string, userId?: string): Promise<void> {
@@ -2598,6 +3071,33 @@ export class FocusBackendService {
         }
       }
     });
+  }
+
+  async logoutAllSessions(userId: string): Promise<{ revokedCount: number }> {
+    let revokedCount = 0;
+    await this.store.update((db) => {
+      this.ensureSecurityCollections(db);
+      const nowIso = new Date().toISOString();
+      for (const s of db.sessions!) {
+        if (s.userId === userId && !s.revokedAt) {
+          s.revokedAt = nowIso;
+          s.revokedReason = 'user_logout_all';
+          revokedCount += 1;
+        }
+      }
+      const actor = db.users.find((u) => u.id === userId);
+      if (actor) {
+        appendAudit(
+          db,
+          actor,
+          'AUTH_LOGOUT_ALL_SESSIONS',
+          `Revoked ${revokedCount} active session(s) across all devices`,
+          actor.organizationId,
+          actor.id
+        );
+      }
+    });
+    return { revokedCount };
   }
 
   getPublicBootstrap(subdomainOrOrgSlug?: string) {
@@ -2700,6 +3200,17 @@ export class FocusBackendService {
     if (!email.includes('@') || email.length < 5) {
       throw new ApiHttpError(400, 'INVALID_EMAIL', 'Please enter a valid administrator email.');
     }
+    const officialEmail = getOfficialRootOwnerEmail();
+    const enforceOfficialEmail =
+      process.env.ENFORCE_ROOT_OWNER_EMAIL === 'true' ||
+      (process.env.NODE_ENV !== 'test' && !process.env.ALLOW_CUSTOM_ROOT_BOOTSTRAP_EMAIL);
+    if (enforceOfficialEmail && email !== officialEmail) {
+      throw new ApiHttpError(
+        403,
+        'UNAUTHORIZED_ROOT_OWNER_EMAIL',
+        `Initial Root Platform Owner setup is restricted strictly to the official platform owner identity (${officialEmail}).`
+      );
+    }
     if (!passwordCheck.valid) {
       throw new ApiHttpError(400, 'WEAK_PASSWORD', passwordCheck.message ?? 'Password is too weak.');
     }
@@ -2731,13 +3242,13 @@ export class FocusBackendService {
         currency: 'USD',
         timezone: 'UTC',
         brandAccent: '#D4AF37',
-        subscriptionPlan: 'FOCUS Enterprise',
+        subscriptionPlan: 'Platform Root',
         subscriptionStatus: 'active',
         accessBlocked: false,
         adminName: displayName,
         adminEmail: email,
         contactPhone: '+1-555-0100',
-        monthlyPriceEstimate: 899,
+        monthlyPriceEstimate: 0,
         seatLimit: 350,
         pointsConfig: {
           pointsPerMinute: 2,
@@ -2814,18 +3325,35 @@ export class FocusBackendService {
 
       if (!db.platformSettings) {
         db.platformSettings = {
-          schemaVersion: 2,
+          schemaVersion: 3,
           rootSuperAdminUserId: adminUser.id,
+          officialRootOwnerEmail: officialEmail,
           platformName: 'FOCUS Rewards Enterprise',
           supportEmail: adminUser.email,
           allowAdditionalSuperAdmins: true,
           requireStepUpForSensitiveActions: true,
           defaultSeatLimit: 100,
           sessionTtlDays: 7,
+          trialEnabled: true,
+          defaultTrialDays: 14,
+          trialDefaultPlanTier: 'growth',
+          trialSeatLimit: 25,
+          allowManagerToAdminPromotion: true,
+          defaultLanguage: 'en',
+          allowSelfServeSignup: true,
+          mfaPolicy: 'recommended',
+          dataRetentionDays: 365,
+          featureControls: {
+            freeTrialSignup: true,
+            employeeSelfRewards: true,
+            customBranding: true,
+            apiWebhooks: false,
+          },
           lastMigratedAt: now,
         };
       } else {
         db.platformSettings.rootSuperAdminUserId = adminUser.id;
+        db.platformSettings.officialRootOwnerEmail = officialEmail;
       }
       if (!Array.isArray(db.platformPlans) || db.platformPlans.length === 0) {
         db.platformPlans = DEFAULT_PLATFORM_PLANS.map((p) => ({
@@ -2844,11 +3372,11 @@ export class FocusBackendService {
         adminName: displayName,
         contactEmail: email,
         contactPhone: '+1-555-0100',
-        planName: 'FOCUS Enterprise',
+        planName: 'Platform Root Governance',
         planTier: 'enterprise',
         billingCycle: 'annual',
-        monthlyPriceUsd: 899,
-        contractPriceUsd: computeContractTotalUsd(899, 'annual'),
+        monthlyPriceUsd: 0,
+        contractPriceUsd: 0,
         currency: 'USD',
         seatLimit: 350,
         originalStartDate: now,
@@ -2858,11 +3386,11 @@ export class FocusBackendService {
         accessBlocked: false,
         paymentStatus: 'paid',
         outstandingBalanceUsd: 0,
-        blockWhenUnpaid: true,
+        blockWhenUnpaid: false,
         autoRenew: true,
         manualRenewalRequired: false,
         gracePeriodDays: 7,
-        expirationNotificationsEnabled: true,
+        expirationNotificationsEnabled: false,
         notifiedThresholdsDays: [],
         lastPaymentDate: now,
         nextBillingDate: endIso,
@@ -2889,7 +3417,11 @@ export class FocusBackendService {
     };
   }
 
-  async login(emailRaw: string, password: string) {
+  async login(
+    emailRaw: string,
+    password: string,
+    mfaInput?: { totpCode?: string; recoveryCode?: string; rememberMe?: boolean }
+  ) {
     this.syncSubscriptionsIfNeeded();
     const email = emailRaw.trim().toLowerCase();
     if (!email || !password) {
@@ -2938,8 +3470,6 @@ export class FocusBackendService {
       throw new ApiHttpError(401, 'INVALID_CREDENTIALS', 'Invalid email or password.');
     }
 
-    this.loginFailures.delete(email);
-
     if (user.status === 'suspended') {
       throw new ApiHttpError(
         403,
@@ -2949,13 +3479,105 @@ export class FocusBackendService {
     }
     assertOrganizationAccessAllowed(db, user, nowMs, { allowBillingRecovery: true });
 
+    // Enforce platform email verification requirement when enabled (exempting protected Root Owner)
+    if (
+      db.platformSettings?.requireEmailVerification === true &&
+      !user.emailVerified &&
+      !user.isRootSuperAdmin
+    ) {
+      throw new ApiHttpError(
+        403,
+        'EMAIL_VERIFICATION_REQUIRED',
+        'Email verification is required before signing in. Please verify your email address.'
+      );
+    }
+
+    // Enforce TOTP MFA or single-use backup code when MFA is enabled on the account
+    let matchedTotpStep: number | undefined;
+    let consumedBackupHash: string | undefined;
+    if (user.mfaEnabled) {
+      const totpCandidate = (mfaInput?.totpCode ?? '').trim();
+      const recoveryCandidate = (mfaInput?.recoveryCode ?? '').trim();
+      if (!totpCandidate && !recoveryCandidate) {
+        throw new ApiHttpError(
+          403,
+          'MFA_REQUIRED',
+          'Multi-factor authentication code is required to complete sign-in.'
+        );
+      }
+
+      let mfaValid = false;
+      if (totpCandidate) {
+        const decryptedSecret = decryptOpaqueSecret(user.mfaSecretEncrypted);
+        if (decryptedSecret) {
+          const check = verifyTotpCode(decryptedSecret, totpCandidate, {
+            lastUsedStep: user.mfaLastUsedStep,
+          });
+          if (check.valid && typeof check.matchedStep === 'number') {
+            mfaValid = true;
+            matchedTotpStep = check.matchedStep;
+          }
+        }
+      } else if (recoveryCandidate) {
+        const normalizedRecovery = normalizeAccessCode(recoveryCandidate);
+        const hashes = user.mfaBackupCodeHashes ?? [];
+        const match = hashes.find((h) => verifyOpaqueSecret(normalizedRecovery, h));
+        if (match) {
+          mfaValid = true;
+          consumedBackupHash = match;
+        }
+      }
+
+      if (!mfaValid) {
+        const current =
+          failureState && nowMs - failureState.firstAttemptMs <= LOGIN_FAILURE_WINDOW_MS
+            ? failureState
+            : { count: 0, firstAttemptMs: nowMs, lockedUntilMs: 0 };
+        const nextCount = current.count + 1;
+        const lockedUntilMs = nextCount >= LOGIN_MAX_FAILURES ? nowMs + LOGIN_LOCKOUT_MS : 0;
+        this.loginFailures.set(email, {
+          count: nextCount,
+          firstAttemptMs: current.firstAttemptMs,
+          lockedUntilMs,
+        });
+        throw new ApiHttpError(
+          401,
+          'INVALID_MFA_CODE',
+          'Invalid or already-used multi-factor authentication code.'
+        );
+      }
+    }
+
+    this.loginFailures.delete(email);
+
     const issued = await this.store.update((draft) => {
       const target = draft.users.find((u) => u.id === user.id)!;
-      return this.issueServerSession(draft, target);
+      if (typeof matchedTotpStep === 'number') {
+        target.mfaLastUsedStep = matchedTotpStep;
+      }
+      if (consumedBackupHash && Array.isArray(target.mfaBackupCodeHashes)) {
+        target.mfaBackupCodeHashes = target.mfaBackupCodeHashes.filter(
+          (h) => h !== consumedBackupHash
+        );
+        appendAudit(
+          draft,
+          target,
+          'AUTH_MFA_BACKUP_CODE_USED',
+          `Used single-use MFA backup recovery code (${target.mfaBackupCodeHashes.length} remaining)`,
+          target.organizationId,
+          target.id
+        );
+      }
+      return this.issueServerSession(draft, target, {
+        rememberMe: Boolean(mfaInput?.rememberMe),
+      });
     });
 
     return {
       token: issued.token,
+      rememberMe: issued.rememberMe,
+      expiresAt: issued.expiresAt,
+      cookieMaxAgeSeconds: issued.cookieMaxAgeSeconds,
       workspace: this.getWorkspaceForUser(user.id, undefined, { allowBillingRecovery: true }),
     };
   }
@@ -3025,6 +3647,13 @@ export class FocusBackendService {
     }
     if (!email.includes('@') || email.length < 5) {
       throw new ApiHttpError(400, 'INVALID_EMAIL', 'Please enter a valid email address.');
+    }
+    if (isReservedRootOwnerEmail(email)) {
+      throw new ApiHttpError(
+        403,
+        'RESERVED_ROOT_OWNER_EMAIL',
+        'This email is reserved for the verified Root Platform Owner and cannot be claimed via public registration.'
+      );
     }
     if (!passwordCheck.valid) {
       throw new ApiHttpError(
@@ -3433,6 +4062,7 @@ export class FocusBackendService {
     recentTimestamps.push(nowMs);
     this.resetRequestHistory.set(email, recentTimestamps);
 
+    let issuedCode: { email: string; displayName: string; code: string; platformName: string } | null = null;
     await this.store.update((db) => {
       this.ensureSecurityCollections(db);
       const user = db.users.find((u) => u.email.toLowerCase() === email);
@@ -3459,7 +4089,26 @@ export class FocusBackendService {
         maxAttempts: PASSWORD_RESET_MAX_ATTEMPTS,
         used: false,
       });
+      issuedCode = {
+        email: user.email,
+        displayName: user.displayName,
+        code,
+        platformName: db.platformSettings?.platformName ?? 'FOCUS Rewards',
+      };
     });
+
+    if (issuedCode) {
+      const target = issuedCode as { email: string; displayName: string; code: string; platformName: string };
+      void this.emailDispatcher({
+        to: target.email,
+        type: 'password_recovery',
+        variables: {
+          platformName: target.platformName,
+          recipientName: target.displayName,
+          recoveryCode: target.code,
+        },
+      });
+    }
 
     return {
       accepted: true,
@@ -4159,7 +4808,118 @@ export class FocusBackendService {
         }
       : null;
 
+    // Strict Privacy Wall: Platform Owner receives ONLY platform-level commercial metadata and aggregate metrics.
+    // Zero customer employee lists, focus session histories, GPS data, tasks, rewards, or internal org analytics.
+    if (isSuperAdmin) {
+      const platformAuditLogs = db.auditLogs
+        .filter(
+          (a) =>
+            a.action.startsWith('PLATFORM_') ||
+            a.action.startsWith('SECURITY_') ||
+            a.action.startsWith('BUSINESS_') ||
+            a.action.startsWith('SUBSCRIPTION_')
+        )
+        .slice(0, 200);
+      const secCount = db.auditLogs.filter(
+        (a) => a.action.startsWith('SECURITY_') || a.action === 'PLATFORM_STEP_UP_FAILED'
+      ).length;
+      const customerOrgs = db.organizations.filter((o) => o.id !== actor.organizationId);
+      const customerSubs = (db.subscriptions ?? []).filter((s) => s.organizationId !== actor.organizationId);
+      const mrr = customerSubs
+        .filter((s) => !s.isTrial && s.status !== 'trialing' && (s.status === 'active' || s.status === 'grace_period'))
+        .reduce((sum, s) => sum + Math.max(0, s.monthlyPriceUsd || 0), 0);
+
+      return {
+        currentUser: sanitizeUser(actor),
+        organization,
+        subscriptionSummary: {
+          isTrial: false,
+          trialExpired: false,
+          status: 'active' as SubscriptionStatus,
+          planTier: 'enterprise' as SubscriptionPlanTier,
+          planName: 'Platform Root Governance',
+        },
+        structures: [],
+        storeItems: [],
+        rewardCategories: [],
+        mySessions: [],
+        activeSession: null,
+        activeSessionEvents: [],
+        tasks: [],
+        goals: [],
+        myRedemptions: [],
+        orgRedemptions: [],
+        myLedger: [],
+        orgLedger: [],
+        challenges: [],
+        notifications: db.notifications
+          .filter((n) => n.userId === actor.id)
+          .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)),
+        leaderboard: [],
+        teacherRoster: [],
+        authorizedStructureIds: [],
+        personalAnalytics: {
+          verifiedMinutesToday: 0,
+          verifiedMinutesThisWeek: 0,
+          verifiedMinutesThisMonth: 0,
+          verifiedMinutesPreviousWeekBaseline: 0,
+          selfComparisonDeltaPct: 0,
+          avgSessionMinutes: 0,
+          completedSessionsThisWeek: 0,
+          completedSessionsThisMonth: 0,
+          interruptionsThisWeek: 0,
+          totalAwaySecondsThisWeek: 0,
+          dailyGoalCompletionPct: 0,
+          weeklyGoalCompletionPct: 0,
+          consistencyScorePct: 0,
+          recentRedemptionsCount: 0,
+          tasksCompletedCount: 0,
+          tasksPendingCount: 0,
+          tasksOverdueCount: 0,
+          taskCompletionRatePct: 0,
+          goalsAchievedCount: 0,
+          goalsTotalCount: 0,
+          coinsEarnedThisWeek: 0,
+          coinsSpentThisWeek: 0,
+          dailySeries: [],
+          weeklyComparison: {
+            currentMinutes: 0,
+            previousMinutes: 0,
+            currentTasks: 0,
+            previousTasks: 0,
+          },
+        },
+        orgAnalytics: null,
+        advancedAnalytics: null,
+        benefitsAnalytics: null,
+        adminUsers: [],
+        orgInvitations: [],
+        orgAccessCodes: [],
+        auditLogs: platformAuditLogs,
+        platformOverview: {
+          organizations: customerOrgs,
+          totalUsers: db.users.length,
+          totalActiveRedemptions: 0,
+          totalCoinsIssued: 0,
+          totalMonthlyRecurringRevenue: Math.round(mrr),
+          platformSettings: db.platformSettings,
+          platformPlans: db.platformPlans ?? DEFAULT_PLATFORM_PLANS,
+          superAdmins: db.users
+            .filter((u) => u.role === 'platform:platform_admin')
+            .map(sanitizeUser),
+          auditIntegrity: verifyAuditChain(db.auditLogs),
+          securityEventsCount: secCount,
+        },
+        schoolScheduleContext: null,
+      };
+    }
+
     const schoolScheduleContext = buildStudentSchoolContext(db, organization, actor, nowMs);
+    const rewardCategories = getOrgRewardCategoriesView(db, organization.id);
+    const benefitsAnalytics =
+      hasStaffView && canViewAnalytics
+        ? this.computeBenefitsAnalyticsFromDb(db, organization, scopedOnly ? leadScopedUserIds : undefined)
+        : null;
 
     return {
       currentUser: sanitizeUser(actor),
@@ -4167,6 +4927,7 @@ export class FocusBackendService {
       subscriptionSummary,
       structures,
       storeItems,
+      rewardCategories,
       mySessions,
       activeSession,
       activeSessionEvents,
@@ -4184,11 +4945,12 @@ export class FocusBackendService {
       personalAnalytics,
       orgAnalytics: canViewAnalytics ? orgAnalytics : null,
       advancedAnalytics,
+      benefitsAnalytics,
       adminUsers,
       orgInvitations,
       orgAccessCodes,
       auditLogs,
-      platformOverview,
+      platformOverview: null,
       schoolScheduleContext,
     };
   }
@@ -5436,10 +6198,28 @@ export class FocusBackendService {
         throw new ApiHttpError(403, 'AUDIENCE_RESTRICTED', 'This reward is restricted to a different member group.');
       }
       if (!isRewardClassroomMatch(item, user)) {
-        throw new ApiHttpError(403, 'CLASSROOM_SCOPE_DENIED', 'This reward is restricted to specific classrooms or cohorts.');
+        throw new ApiHttpError(
+          403,
+          'CLASSROOM_SCOPE_DENIED',
+          'This benefit is restricted to specific departments or teams.'
+        );
+      }
+      if (!isRewardUserMatch(item, user)) {
+        throw new ApiHttpError(
+          403,
+          'BENEFIT_USER_RESTRICTED',
+          'This benefit is restricted to specific eligible employees.'
+        );
+      }
+      if (!isBenefitOwnerApprovedForClaim(item)) {
+        throw new ApiHttpError(
+          403,
+          'BENEFIT_OWNER_APPROVAL_REQUIRED',
+          'Financial and employment-related benefits require explicit Business Owner approval before employees can claim them.'
+        );
       }
       if (item.stock <= 0) {
-        throw new ApiHttpError(409, 'OUT_OF_STOCK', 'This reward is currently out of stock.');
+        throw new ApiHttpError(409, 'OUT_OF_STOCK', 'This benefit is currently out of stock.');
       }
       if (item.perUserLimit && item.perUserLimit > 0) {
         const existingUserCount = db.redemptions.filter(
@@ -5453,7 +6233,7 @@ export class FocusBackendService {
           throw new ApiHttpError(
             409,
             'PER_USER_LIMIT_REACHED',
-            `Per-member redemption limit (${item.perUserLimit}) reached for this reward.`
+            `Per-member claim limit (${item.perUserLimit}) reached for this benefit.`
           );
         }
       }
@@ -5461,7 +6241,7 @@ export class FocusBackendService {
         cleanKey &&
         db.redemptions.some((r) => r.userId === user.id && r.idempotencyKey === cleanKey)
       ) {
-        throw new ApiHttpError(409, 'DUPLICATE_REDEMPTION', 'This redemption request was already processed.');
+        throw new ApiHttpError(409, 'DUPLICATE_REDEMPTION', 'This benefit claim was already processed.');
       }
       const nowMs = Date.now();
       const recentSameReward = db.redemptions.find(
@@ -5474,7 +6254,7 @@ export class FocusBackendService {
         throw new ApiHttpError(
           409,
           'DUPLICATE_REDEMPTION',
-          'Please wait a moment before redeeming the same reward again.'
+          'Please wait a moment before claiming the same benefit again.'
         );
       }
       if (user.coinsBalance < item.coinCost) {
@@ -5488,6 +6268,14 @@ export class FocusBackendService {
       user.coinsBalance -= item.coinCost;
       item.stock -= 1;
 
+      const userStructure = user.structureId
+        ? db.structures.find((s) => s.id === user.structureId && s.organizationId === orgId)
+        : undefined;
+      const effectiveBenefitType = sanitizeBenefitFundingType(
+        item.benefitType,
+        item.category,
+        item.providerType
+      );
       const prefix = item.domain === 'school' ? 'AUR' : 'MRD';
       const code = `${prefix}-${crypto.randomInt(1000, 10000)}`;
       const record: RedemptionRecord = {
@@ -5496,9 +6284,18 @@ export class FocusBackendService {
         domain: item.domain,
         userId: user.id,
         userName: user.displayName,
+        structureId: userStructure?.id ?? user.structureId,
+        structureName: userStructure?.name,
         rewardId: item.id,
         rewardTitle: item.title,
         rewardImageUrl: item.imageUrl,
+        category: item.category,
+        benefitType: effectiveBenefitType,
+        requiresApproval: Boolean(item.requiresApproval || itemRequiresOwnerApproval(item)),
+        recordedCostUsd:
+          typeof item.recordedCostUsd === 'number' && Number.isFinite(item.recordedCostUsd)
+            ? item.recordedCostUsd
+            : undefined,
         coinCost: item.coinCost,
         status: 'requested',
         redemptionCode: code,
@@ -5515,7 +6312,7 @@ export class FocusBackendService {
         entryType: 'debit',
         source: 'reward_redemption',
         amount: item.coinCost,
-        reason: `Redeemed: ${item.title} (${code})`,
+        reason: `Claimed benefit: ${item.title} (${code})`,
         actorId: user.id,
         actorName: user.displayName,
       });
@@ -5524,8 +6321,8 @@ export class FocusBackendService {
         db,
         user.id,
         item.organizationId,
-        'Redemption Confirmed',
-        `Your voucher ${code} for "${item.title}" is pending fulfillment.`,
+        'Benefit Claim Submitted',
+        `Your claim ${code} for "${item.title}" is pending employer fulfillment.`,
         'reward'
       );
       this.rebuildTenantIndexes(db);
@@ -5995,6 +6792,11 @@ export class FocusBackendService {
       limitedTimeLabel?: string;
       targetAudience?: RewardStoreItemRecord['targetAudience'];
       allowedStructureIds?: string[];
+      allowedUserIds?: string[];
+      benefitType?: BenefitFundingType;
+      requiresApproval?: boolean;
+      employerApproved?: boolean;
+      recordedCostUsd?: number | null;
       fulfillmentType?: RewardStoreItemRecord['fulfillmentType'];
       providerType?: RewardStoreItemRecord['providerType'];
       exclusive?: boolean;
@@ -6005,37 +6807,49 @@ export class FocusBackendService {
   ) {
     const title = (input.title ?? '').trim();
     if (title.length < 2) {
-      throw new ApiHttpError(400, 'INVALID_TITLE', 'Reward title is required.');
+      throw new ApiHttpError(400, 'INVALID_TITLE', 'Benefit title is required.');
     }
     const rawCost = Number(input.coinCost);
     if (!Number.isFinite(rawCost) || rawCost < 1) {
-      throw new ApiHttpError(400, 'INVALID_PRICE', 'Reward point price must be at least 1 FocusCoin.');
+      throw new ApiHttpError(400, 'INVALID_PRICE', 'FocusCoins cost must be at least 1 FocusCoin.');
     }
     const rawStock = Number(input.stock);
     if (!Number.isFinite(rawStock) || rawStock < 0) {
       throw new ApiHttpError(400, 'INVALID_STOCK', 'Stock quantity cannot be negative.');
     }
+    let cleanRecordedCostUsd: number | undefined;
+    if (input.recordedCostUsd !== undefined && input.recordedCostUsd !== null) {
+      const parsedUsd = Number(input.recordedCostUsd);
+      if (!Number.isFinite(parsedUsd) || parsedUsd < 0 || parsedUsd > 1_000_000) {
+        throw new ApiHttpError(400, 'INVALID_RECORDED_COST', 'Recorded employer cost must be a valid non-negative amount.');
+      }
+      cleanRecordedCostUsd = Math.round(parsedUsd * 100) / 100;
+    }
 
     await this.store.update((db) => {
       const actor = db.users.find((u) => u.id === actorId);
       if (!actor) throw new ApiHttpError(404, 'ACTOR_NOT_FOUND', 'User not found.');
+      this.assertNotPlatformOwnerOnCustomerOps(actor, 'organization benefits catalog creation', input.targetOrgId);
       if (!hasGranularPermission(actor, 'rewards:create')) {
         this.failAuthz(
           actor.id,
           403,
           'PERMISSION_DENIED',
-          'Reward catalog management permission is required.'
+          'Benefits catalog management permission is required.'
         );
       }
       const orgId = this.resolveEffectiveOrgIdChecked(actor, input.targetOrgId);
       const org = db.organizations.find((o) => o.id === orgId);
       if (!org) throw new ApiHttpError(404, 'ORG_NOT_FOUND', 'Organization not found.');
 
-      const category = (input.category ?? '').trim() || (org.domain === 'work' ? 'Products' : 'School Privileges');
+      const category =
+        (input.category ?? '').trim() ||
+        (org.domain === 'work' ? 'Recognition & Team Benefits' : 'School Privileges');
       const imageUrl = sanitizeRewardImageUrl(input.imageUrl, category);
       const providerType =
         input.providerType ??
         (input.fulfillmentType === 'preview' ? 'external_partner' : 'organization');
+      const benefitType = sanitizeBenefitFundingType(input.benefitType, category, providerType);
 
       const validOrgStructureIds = new Set(
         db.structures.filter((s) => s.organizationId === org.id).map((s) => s.id)
@@ -6044,13 +6858,34 @@ export class FocusBackendService {
         ? Array.from(new Set(input.allowedStructureIds.filter((id) => validOrgStructureIds.has(id))))
         : [];
 
+      const validOrgUserIds = new Set(
+        db.users.filter((u) => u.organizationId === org.id).map((u) => u.id)
+      );
+      const cleanUserIds = Array.isArray(input.allowedUserIds)
+        ? Array.from(new Set(input.allowedUserIds.filter((id) => validOrgUserIds.has(id))))
+        : [];
+
+      const actorIsOwner = isBusinessOwner(actor.role) || actor.role === 'school:admin';
+      const mustRequireOwnerApproval = itemRequiresOwnerApproval({
+        category,
+        benefitType,
+      });
+      const requiresApproval = mustRequireOwnerApproval || Boolean(input.requiresApproval);
+      const employerApproved = mustRequireOwnerApproval
+        ? actorIsOwner
+          ? input.employerApproved !== false
+          : false
+        : actorIsOwner
+        ? input.employerApproved ?? true
+        : undefined;
+
       const nowIso = new Date().toISOString();
       const newItem: RewardStoreItemRecord = {
         id: generateId('rew'),
         organizationId: org.id,
         domain: org.domain,
         title,
-        description: (input.description ?? '').trim() || 'Curated reward inside the organization catalog.',
+        description: (input.description ?? '').trim() || 'Curated benefit inside the organization Employee Benefits Center.',
         category,
         coinCost: Math.min(1_000_000, Math.max(1, Math.round(rawCost))),
         imageUrl,
@@ -6070,15 +6905,24 @@ export class FocusBackendService {
             : undefined,
         targetAudience: input.targetAudience ?? 'all',
         allowedStructureIds: cleanStructures.length > 0 ? cleanStructures : undefined,
+        allowedUserIds: cleanUserIds.length > 0 ? cleanUserIds : undefined,
+        benefitType,
+        requiresApproval,
+        employerApproved,
+        employerApprovedById: employerApproved ? actor.id : undefined,
+        employerApprovedAt: employerApproved ? nowIso : undefined,
+        recordedCostUsd: cleanRecordedCostUsd,
         fulfillmentType:
           input.fulfillmentType ?? (providerType === 'organization' ? 'live' : 'preview'),
         providerType,
         exclusive: Boolean(input.exclusive),
         redemptionTerms:
           input.redemptionTerms?.trim() ||
-          (providerType === 'organization'
-            ? 'Collected from your organization desk once staff confirms your voucher.'
-            : 'Internal preview code issued while external merchant integration is pending.'),
+          (benefitType === 'employer_funded'
+            ? 'Employer-funded corporate benefit. Subject to Business Owner authorization and internal HR/finance fulfillment.'
+            : providerType === 'organization'
+            ? 'Fulfilled by your organization People & Operations team upon verification.'
+            : 'Third-party partner voucher. Fulfillment subject to partner issuance terms.'),
         expiresAt: input.expiresAt?.trim() || undefined,
         customEdited: true,
         updatedAt: nowIso,
@@ -6091,7 +6935,7 @@ export class FocusBackendService {
         db,
         actor,
         'STORE_ITEM_CREATE',
-        `Added catalog reward "${newItem.title}" (${newItem.coinCost} coins, stock=${newItem.stock})`,
+        `Added benefit "${newItem.title}" (${newItem.coinCost} FocusCoins, type=${benefitType}, stock=${newItem.stock}, ownerApproved=${Boolean(employerApproved)})`,
         org.id,
         newItem.id
       );
@@ -6122,36 +6966,44 @@ export class FocusBackendService {
         | 'exclusive'
         | 'targetAudience'
         | 'allowedStructureIds'
+        | 'allowedUserIds'
+        | 'benefitType'
+        | 'requiresApproval'
+        | 'employerApproved'
         | 'providerType'
         | 'fulfillmentType'
         | 'redemptionTerms'
         | 'limitedTimeLabel'
         | 'expiresAt'
       >
-    >,
+    > & { recordedCostUsd?: number | null },
     targetOrgIdForSuperAdmin?: string
   ) {
     await this.store.update((db) => {
       const actor = db.users.find((u) => u.id === actorId);
       if (!actor) throw new ApiHttpError(404, 'ACTOR_NOT_FOUND', 'User not found.');
+      this.assertNotPlatformOwnerOnCustomerOps(actor, 'organization benefits catalog update', targetOrgIdForSuperAdmin);
       if (!hasGranularPermission(actor, 'rewards:edit')) {
         this.failAuthz(
           actor.id,
           403,
           'PERMISSION_DENIED',
-          'Reward catalog management permission is required.',
+          'Benefits catalog management permission is required.',
           itemId
         );
       }
       this.resolveEffectiveOrgIdChecked(actor, targetOrgIdForSuperAdmin);
       const item = db.storeItems.find((i) => i.id === itemId);
-      if (!item) throw new ApiHttpError(404, 'ITEM_NOT_FOUND', 'Store item not found.');
+      if (!item) throw new ApiHttpError(404, 'ITEM_NOT_FOUND', 'Benefit item not found.');
       if (actor.role !== 'platform:platform_admin' && item.organizationId !== actor.organizationId) {
         this.failAuthz(actor.id, 403, 'CROSS_ORG_DENIED', 'Cross-organization mutation denied.', itemId);
       }
 
+      const actorIsOwner = isBusinessOwner(actor.role) || actor.role === 'school:admin';
       const prevCost = item.coinCost;
       const prevStock = item.stock;
+      const prevCategory = item.category;
+      const prevBenefitType = item.benefitType;
       let textEdited = false;
 
       if (typeof patch.category === 'string' && patch.category.trim().length >= 2) {
@@ -6160,7 +7012,7 @@ export class FocusBackendService {
       if (typeof patch.title === 'string') {
         const trimmed = patch.title.trim();
         if (trimmed.length < 2) {
-          throw new ApiHttpError(400, 'INVALID_TITLE', 'Reward title is required.');
+          throw new ApiHttpError(400, 'INVALID_TITLE', 'Benefit title is required.');
         }
         if (trimmed !== item.title) textEdited = true;
         item.title = trimmed;
@@ -6177,7 +7029,7 @@ export class FocusBackendService {
       }
       if (typeof patch.coinCost === 'number') {
         if (!Number.isFinite(patch.coinCost) || patch.coinCost < 1) {
-          throw new ApiHttpError(400, 'INVALID_PRICE', 'Reward point price must be at least 1 FocusCoin.');
+          throw new ApiHttpError(400, 'INVALID_PRICE', 'FocusCoins cost must be at least 1 FocusCoin.');
         }
         item.coinCost = Math.min(1_000_000, Math.max(1, Math.round(patch.coinCost)));
       }
@@ -6219,11 +7071,72 @@ export class FocusBackendService {
         );
         item.allowedStructureIds = clean.length > 0 ? clean : undefined;
       }
+      if (Array.isArray(patch.allowedUserIds)) {
+        const validOrgUserIds = new Set(
+          db.users.filter((u) => u.organizationId === item.organizationId).map((u) => u.id)
+        );
+        const cleanUsers = Array.from(
+          new Set(patch.allowedUserIds.filter((id) => validOrgUserIds.has(id)))
+        );
+        item.allowedUserIds = cleanUsers.length > 0 ? cleanUsers : undefined;
+      }
       if (patch.providerType) {
         item.providerType = patch.providerType;
         item.fulfillmentType = patch.providerType === 'organization' ? 'live' : 'preview';
       } else if (patch.fulfillmentType) {
         item.fulfillmentType = patch.fulfillmentType;
+      }
+      if (patch.benefitType !== undefined) {
+        item.benefitType = sanitizeBenefitFundingType(
+          patch.benefitType,
+          item.category,
+          item.providerType
+        );
+      }
+      if (patch.recordedCostUsd !== undefined) {
+        if (patch.recordedCostUsd === null) {
+          item.recordedCostUsd = undefined;
+        } else {
+          const parsedUsd = Number(patch.recordedCostUsd);
+          if (!Number.isFinite(parsedUsd) || parsedUsd < 0 || parsedUsd > 1_000_000) {
+            throw new ApiHttpError(
+              400,
+              'INVALID_RECORDED_COST',
+              'Recorded employer cost must be a valid non-negative amount.'
+            );
+          }
+          item.recordedCostUsd = Math.round(parsedUsd * 100) / 100;
+        }
+      }
+      if (typeof patch.requiresApproval === 'boolean') {
+        item.requiresApproval = patch.requiresApproval;
+      }
+      const nowRequiresOwnerApproval = itemRequiresOwnerApproval(item);
+      if (nowRequiresOwnerApproval) {
+        item.requiresApproval = true;
+      }
+      if (typeof patch.employerApproved === 'boolean') {
+        if (!actorIsOwner) {
+          this.failAuthz(
+            actor.id,
+            403,
+            'OWNER_APPROVAL_REQUIRED',
+            'Only the Business Owner can approve or revoke employer-funded benefits.',
+            itemId
+          );
+        }
+        item.employerApproved = patch.employerApproved;
+        item.employerApprovedById = patch.employerApproved ? actor.id : undefined;
+        item.employerApprovedAt = patch.employerApproved ? new Date().toISOString() : undefined;
+      } else if (
+        nowRequiresOwnerApproval &&
+        !actorIsOwner &&
+        (item.category !== prevCategory || item.benefitType !== prevBenefitType || patch.recordedCostUsd !== undefined)
+      ) {
+        // Non-owner modified financial/HR classification or cost — require fresh Business Owner approval
+        item.employerApproved = false;
+        item.employerApprovedById = undefined;
+        item.employerApprovedAt = undefined;
       }
       if (typeof patch.redemptionTerms === 'string') {
         const nextTerms = patch.redemptionTerms.trim() || undefined;
@@ -6265,12 +7178,12 @@ export class FocusBackendService {
       if (prevCost !== item.coinCost) deltaParts.push(`price ${prevCost}->${item.coinCost}`);
       if (prevStock !== item.stock) deltaParts.push(`stock ${prevStock}->${item.stock}`);
       if (typeof patch.active === 'boolean') deltaParts.push(item.active ? 'activated' : 'disabled');
-      const deltaNote = deltaParts.length > 0 ? ` (${deltaParts.join(', ')})` : ` (${item.coinCost} coins, stock=${item.stock})`;
+      const deltaNote = deltaParts.length > 0 ? ` (${deltaParts.join(', ')})` : ` (${item.coinCost} FocusCoins, stock=${item.stock})`;
       appendAudit(
         db,
         actor,
         'STORE_ITEM_UPDATE',
-        `Updated catalog reward "${item.title}"${deltaNote}`,
+        `Updated benefit "${item.title}"${deltaNote}`,
         item.organizationId,
         item.id
       );
@@ -6475,27 +7388,532 @@ export class FocusBackendService {
     await this.store.update((db) => {
       const actor = db.users.find((u) => u.id === actorId);
       if (!actor) throw new ApiHttpError(404, 'ACTOR_NOT_FOUND', 'User not found.');
+      this.assertNotPlatformOwnerOnCustomerOps(actor, 'organization benefits catalog deletion', targetOrgIdForSuperAdmin);
       if (!hasGranularPermission(actor, 'rewards:delete')) {
         this.failAuthz(
           actor.id,
           403,
           'PERMISSION_DENIED',
-          'Reward catalog management permission is required.',
+          'Benefits catalog management permission is required.',
           itemId
         );
       }
       this.resolveEffectiveOrgIdChecked(actor, targetOrgIdForSuperAdmin);
       const idx = db.storeItems.findIndex((i) => i.id === itemId);
-      if (idx === -1) throw new ApiHttpError(404, 'ITEM_NOT_FOUND', 'Store item not found.');
+      if (idx === -1) throw new ApiHttpError(404, 'ITEM_NOT_FOUND', 'Benefit item not found.');
       const item = db.storeItems[idx];
       if (actor.role !== 'platform:platform_admin' && item.organizationId !== actor.organizationId) {
         this.failAuthz(actor.id, 403, 'CROSS_ORG_DENIED', 'Cross-organization deletion denied.', itemId);
       }
-      db.storeItems.splice(idx, 1);
+      const hasHistoricalRedemptions = db.redemptions.some(
+        (r) => r.rewardId === item.id && r.organizationId === item.organizationId
+      );
+      if (hasHistoricalRedemptions) {
+        // Non-destructive archival: preserve historical claim & accounting records
+        item.active = false;
+        item.archived = true;
+        item.updatedAt = new Date().toISOString();
+        item.updatedBy = actor.id;
+        appendAudit(
+          db,
+          actor,
+          'STORE_ITEM_ARCHIVE',
+          `Archived benefit "${item.title}" to preserve historical redemption records`,
+          item.organizationId,
+          item.id
+        );
+      } else {
+        db.storeItems.splice(idx, 1);
+        appendAudit(db, actor, 'STORE_ITEM_DELETE', `Removed benefit "${item.title}"`, item.organizationId, item.id);
+      }
       this.rebuildTenantIndexes(db);
-      appendAudit(db, actor, 'STORE_ITEM_DELETE', `Removed catalog reward "${item.title}"`, item.organizationId, item.id);
     });
     return this.getWorkspaceForUser(actorId, targetOrgIdForSuperAdmin);
+  }
+
+  async setBenefitOwnerApproval(
+    actorId: string,
+    itemId: string,
+    approved: boolean,
+    targetOrgId?: string
+  ) {
+    await this.store.update((db) => {
+      const actor = db.users.find((u) => u.id === actorId);
+      if (!actor) throw new ApiHttpError(404, 'ACTOR_NOT_FOUND', 'User not found.');
+      this.assertNotPlatformOwnerOnCustomerOps(actor, 'employer benefit authorization', targetOrgId);
+      const actorIsOwner = isBusinessOwner(actor.role) || actor.role === 'school:admin';
+      if (!actorIsOwner) {
+        this.failAuthz(
+          actor.id,
+          403,
+          'OWNER_APPROVAL_REQUIRED',
+          'Only the Business Owner can approve or revoke financial and employment-related benefits.',
+          itemId
+        );
+      }
+      const item = db.storeItems.find((i) => i.id === itemId);
+      if (!item) throw new ApiHttpError(404, 'ITEM_NOT_FOUND', 'Benefit item not found.');
+      if (item.organizationId !== actor.organizationId) {
+        this.failAuthz(actor.id, 403, 'CROSS_ORG_DENIED', 'Cross-organization benefit approval denied.', itemId);
+      }
+      const nowIso = new Date().toISOString();
+      item.employerApproved = Boolean(approved);
+      item.employerApprovedById = approved ? actor.id : undefined;
+      item.employerApprovedAt = approved ? nowIso : undefined;
+      item.updatedAt = nowIso;
+      item.updatedBy = actor.id;
+      appendAudit(
+        db,
+        actor,
+        approved ? 'BENEFIT_OWNER_APPROVED' : 'BENEFIT_OWNER_APPROVAL_REVOKED',
+        `${approved ? 'Approved' : 'Revoked approval for'} employer benefit "${item.title}"`,
+        item.organizationId,
+        item.id
+      );
+    });
+    return this.getWorkspaceForUser(actorId, targetOrgId);
+  }
+
+  private ensureOrgRewardCategoriesInDb(db: FocusDatabaseSchema, organizationId: string): RewardCategoryRecord[] {
+    if (!Array.isArray(db.rewardCategories)) {
+      db.rewardCategories = [];
+    }
+    const existing = db.rewardCategories.filter((c) => c.organizationId === organizationId);
+    if (existing.length === 0) {
+      const seeded = buildDefaultCategoriesForOrg(organizationId, new Date().toISOString());
+      db.rewardCategories.push(...seeded);
+      return seeded;
+    }
+    return existing;
+  }
+
+  listRewardCategories(actorId: string, targetOrgId?: string): RewardCategoryRecord[] {
+    const db = this.store.read();
+    const actor = db.users.find((u) => u.id === actorId);
+    if (!actor) throw new ApiHttpError(404, 'ACTOR_NOT_FOUND', 'User not found.');
+    this.assertNotPlatformOwnerOnCustomerOps(actor, 'organization benefit categories', targetOrgId);
+    const orgId = this.resolveEffectiveOrgIdChecked(actor, targetOrgId);
+    return getOrgRewardCategoriesView(db, orgId);
+  }
+
+  async createRewardCategory(
+    actorId: string,
+    input: {
+      name: string;
+      description?: string;
+      defaultImageUrl?: string;
+      defaultFundingType?: BenefitFundingType;
+      requiresOwnerApproval?: boolean;
+      active?: boolean;
+      sortOrder?: number;
+      targetOrgId?: string;
+    }
+  ) {
+    const name = (input.name ?? '').trim();
+    if (name.length < 2 || name.length > 80) {
+      throw new ApiHttpError(400, 'INVALID_CATEGORY_NAME', 'Category name must be between 2 and 80 characters.');
+    }
+    await this.store.update((db) => {
+      const actor = db.users.find((u) => u.id === actorId);
+      if (!actor) throw new ApiHttpError(404, 'ACTOR_NOT_FOUND', 'User not found.');
+      this.assertNotPlatformOwnerOnCustomerOps(actor, 'organization benefit category creation', input.targetOrgId);
+      if (!hasGranularPermission(actor, 'rewards:create')) {
+        this.failAuthz(actor.id, 403, 'PERMISSION_DENIED', 'Benefits catalog permission is required.');
+      }
+      const orgId = this.resolveEffectiveOrgIdChecked(actor, input.targetOrgId);
+      const existing = this.ensureOrgRewardCategoriesInDb(db, orgId);
+      const slug = slugifyCategoryName(name);
+      if (existing.some((c) => c.slug === slug || c.name.toLowerCase() === name.toLowerCase())) {
+        throw new ApiHttpError(409, 'DUPLICATE_CATEGORY', 'A benefit category with this name already exists.');
+      }
+      const nowIso = new Date().toISOString();
+      const validFunding =
+        input.defaultFundingType === 'employer_funded' ||
+        input.defaultFundingType === 'third_party_voucher' ||
+        input.defaultFundingType === 'non_monetary_privilege'
+          ? input.defaultFundingType
+          : undefined;
+      const created: RewardCategoryRecord = {
+        id: generateId('cat'),
+        organizationId: orgId,
+        slug,
+        name,
+        description: (input.description ?? '').trim() || 'Custom organization benefit category.',
+        defaultImageUrl: input.defaultImageUrl
+          ? sanitizeRewardImageUrl(input.defaultImageUrl, name)
+          : undefined,
+        defaultFundingType: validFunding,
+        requiresOwnerApproval:
+          input.requiresOwnerApproval !== undefined
+            ? Boolean(input.requiresOwnerApproval) || validFunding === 'employer_funded'
+            : validFunding === 'employer_funded',
+        isDefault: false,
+        active: input.active ?? true,
+        sortOrder:
+          typeof input.sortOrder === 'number' && Number.isFinite(input.sortOrder)
+            ? Math.max(1, Math.min(999, Math.round(input.sortOrder)))
+            : existing.length + 1,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      db.rewardCategories!.push(created);
+      appendAudit(
+        db,
+        actor,
+        'REWARD_CATEGORY_CREATE',
+        `Created benefit category "${created.name}"`,
+        orgId,
+        created.id
+      );
+    });
+    return this.getWorkspaceForUser(actorId, input.targetOrgId);
+  }
+
+  async updateRewardCategory(
+    actorId: string,
+    categoryId: string,
+    patch: {
+      name?: string;
+      description?: string;
+      defaultImageUrl?: string;
+      active?: boolean;
+      sortOrder?: number;
+      targetOrgId?: string;
+    }
+  ) {
+    await this.store.update((db) => {
+      const actor = db.users.find((u) => u.id === actorId);
+      if (!actor) throw new ApiHttpError(404, 'ACTOR_NOT_FOUND', 'User not found.');
+      this.assertNotPlatformOwnerOnCustomerOps(actor, 'organization benefit category update', patch.targetOrgId);
+      if (!hasGranularPermission(actor, 'rewards:edit')) {
+        this.failAuthz(actor.id, 403, 'PERMISSION_DENIED', 'Benefits catalog permission is required.', categoryId);
+      }
+      const orgId = this.resolveEffectiveOrgIdChecked(actor, patch.targetOrgId);
+      this.ensureOrgRewardCategoriesInDb(db, orgId);
+      const cat = db.rewardCategories!.find((c) => c.id === categoryId);
+      if (!cat) throw new ApiHttpError(404, 'CATEGORY_NOT_FOUND', 'Benefit category not found.');
+      if (cat.organizationId !== actor.organizationId) {
+        this.failAuthz(actor.id, 403, 'CROSS_ORG_DENIED', 'Cross-organization category update denied.', categoryId);
+      }
+      const oldName = cat.name;
+      if (typeof patch.name === 'string') {
+        const clean = patch.name.trim();
+        if (clean.length < 2 || clean.length > 80) {
+          throw new ApiHttpError(400, 'INVALID_CATEGORY_NAME', 'Category name must be between 2 and 80 characters.');
+        }
+        cat.name = clean;
+        if (!cat.isDefault) {
+          cat.slug = slugifyCategoryName(clean);
+        }
+        if (clean !== oldName) {
+          for (const item of db.storeItems) {
+            if (item.organizationId === orgId && item.category === oldName) {
+              item.category = clean;
+            }
+          }
+        }
+      }
+      if (typeof patch.description === 'string') {
+        cat.description = patch.description.trim();
+      }
+      if (typeof patch.defaultImageUrl === 'string' && patch.defaultImageUrl.trim()) {
+        cat.defaultImageUrl = sanitizeRewardImageUrl(patch.defaultImageUrl, cat.name);
+      }
+      if (typeof patch.active === 'boolean') {
+        cat.active = patch.active;
+      }
+      if (typeof patch.sortOrder === 'number' && Number.isFinite(patch.sortOrder)) {
+        cat.sortOrder = Math.max(1, Math.min(999, Math.round(patch.sortOrder)));
+      }
+      cat.updatedAt = new Date().toISOString();
+      appendAudit(
+        db,
+        actor,
+        'REWARD_CATEGORY_UPDATE',
+        `Updated benefit category "${cat.name}" (active=${cat.active})`,
+        orgId,
+        cat.id
+      );
+    });
+    return this.getWorkspaceForUser(actorId, patch.targetOrgId);
+  }
+
+  async deleteRewardCategory(actorId: string, categoryId: string, targetOrgId?: string) {
+    await this.store.update((db) => {
+      const actor = db.users.find((u) => u.id === actorId);
+      if (!actor) throw new ApiHttpError(404, 'ACTOR_NOT_FOUND', 'User not found.');
+      this.assertNotPlatformOwnerOnCustomerOps(actor, 'organization benefit category deletion', targetOrgId);
+      if (!hasGranularPermission(actor, 'rewards:delete')) {
+        this.failAuthz(actor.id, 403, 'PERMISSION_DENIED', 'Benefits catalog permission is required.', categoryId);
+      }
+      const orgId = this.resolveEffectiveOrgIdChecked(actor, targetOrgId);
+      this.ensureOrgRewardCategoriesInDb(db, orgId);
+      const idx = db.rewardCategories!.findIndex((c) => c.id === categoryId);
+      if (idx === -1) throw new ApiHttpError(404, 'CATEGORY_NOT_FOUND', 'Benefit category not found.');
+      const cat = db.rewardCategories![idx];
+      if (cat.organizationId !== actor.organizationId) {
+        this.failAuthz(actor.id, 403, 'CROSS_ORG_DENIED', 'Cross-organization category deletion denied.', categoryId);
+      }
+      const referenced = db.storeItems.some(
+        (i) => i.organizationId === orgId && i.category === cat.name
+      );
+      if (referenced || cat.isDefault) {
+        cat.active = false;
+        cat.updatedAt = new Date().toISOString();
+        appendAudit(
+          db,
+          actor,
+          'REWARD_CATEGORY_DEACTIVATE',
+          `Deactivated benefit category "${cat.name}" while preserving catalog history`,
+          orgId,
+          cat.id
+        );
+      } else {
+        db.rewardCategories!.splice(idx, 1);
+        appendAudit(
+          db,
+          actor,
+          'REWARD_CATEGORY_DELETE',
+          `Removed custom benefit category "${cat.name}"`,
+          orgId,
+          cat.id
+        );
+      }
+    });
+    return this.getWorkspaceForUser(actorId, targetOrgId);
+  }
+
+  private computeBenefitsAnalyticsFromDb(
+    db: FocusDatabaseSchema,
+    organization: OrganizationRecord,
+    scopedUserIds?: Set<string>
+  ): BenefitsAnalyticsSummary {
+    const orgItems = db.storeItems.filter((i) => i.organizationId === organization.id);
+    const itemById = new Map(orgItems.map((i) => [i.id, i]));
+    const userById = new Map(
+      db.users.filter((u) => u.organizationId === organization.id).map((u) => [u.id, u])
+    );
+    const structureById = new Map(
+      db.structures.filter((s) => s.organizationId === organization.id).map((s) => [s.id, s])
+    );
+
+    const orgRedemptions = db.redemptions.filter(
+      (r) =>
+        r.organizationId === organization.id &&
+        (!scopedUserIds || scopedUserIds.has(r.userId))
+    );
+
+    const activeClaims = orgRedemptions.filter(
+      (r) => r.status !== 'rejected' && r.status !== 'cancelled'
+    );
+    const pendingClaims = orgRedemptions.filter(
+      (r) => r.status === 'requested' || r.status === 'approved' || r.status === 'ready'
+    );
+    const fulfilledClaims = orgRedemptions.filter((r) => r.status === 'fulfilled');
+    const cancelledOrRejectedCount = orgRedemptions.filter(
+      (r) => r.status === 'rejected' || r.status === 'cancelled'
+    ).length;
+
+    const resolveCostUsd = (r: RedemptionRecord): number => {
+      if (typeof r.recordedCostUsd === 'number' && Number.isFinite(r.recordedCostUsd) && r.recordedCostUsd > 0) {
+        return r.recordedCostUsd;
+      }
+      const itemCost = itemById.get(r.rewardId)?.recordedCostUsd;
+      if (typeof itemCost === 'number' && Number.isFinite(itemCost) && itemCost > 0) {
+        return itemCost;
+      }
+      return 0;
+    };
+
+    const hasRecordedFinancialCosts =
+      orgItems.some((i) => typeof i.recordedCostUsd === 'number' && i.recordedCostUsd > 0) ||
+      orgRedemptions.some((r) => typeof r.recordedCostUsd === 'number' && r.recordedCostUsd > 0);
+
+    const outstandingLiabilitiesUsd =
+      Math.round(pendingClaims.reduce((sum, r) => sum + resolveCostUsd(r), 0) * 100) / 100;
+    const fulfilledSpendUsd =
+      Math.round(fulfilledClaims.reduce((sum, r) => sum + resolveCostUsd(r), 0) * 100) / 100;
+
+    const monthlyCashBudgetUsd =
+      typeof organization.rewardBudget?.monthlyCashBudgetUsd === 'number' &&
+      organization.rewardBudget.monthlyCashBudgetUsd > 0
+        ? organization.rewardBudget.monthlyCashBudgetUsd
+        : null;
+
+    const monthStartMs = startOfUtcDayMs(Date.now() - 29 * 86_400_000);
+    const spendLast30dUsd = activeClaims
+      .filter((r) => Date.parse(r.requestedAt) >= monthStartMs)
+      .reduce((sum, r) => sum + resolveCostUsd(r), 0);
+
+    const budgetUtilizationPct =
+      monthlyCashBudgetUsd && hasRecordedFinancialCosts
+        ? Math.min(999, Math.round((spendLast30dUsd / monthlyCashBudgetUsd) * 100))
+        : null;
+
+    // Most popular benefits
+    const popularMap = new Map<
+      string,
+      {
+        rewardId: string;
+        title: string;
+        category: string;
+        benefitType: BenefitFundingType;
+        claimCount: number;
+        coinsSpent: number;
+        recordedCostUsd: number;
+      }
+    >();
+    for (const r of activeClaims) {
+      const item = itemById.get(r.rewardId);
+      const bType = sanitizeBenefitFundingType(
+        r.benefitType ?? item?.benefitType,
+        r.category ?? item?.category ?? 'Recognition & Team Benefits',
+        item?.providerType
+      );
+      const cur = popularMap.get(r.rewardId) ?? {
+        rewardId: r.rewardId,
+        title: r.rewardTitle,
+        category: r.category ?? item?.category ?? 'Recognition & Team Benefits',
+        benefitType: bType,
+        claimCount: 0,
+        coinsSpent: 0,
+        recordedCostUsd: 0,
+      };
+      cur.claimCount += 1;
+      cur.coinsSpent += r.coinCost;
+      cur.recordedCostUsd = Math.round((cur.recordedCostUsd + resolveCostUsd(r)) * 100) / 100;
+      popularMap.set(r.rewardId, cur);
+    }
+
+    // Department participation
+    const deptMap = new Map<
+      string,
+      { structureId: string; structureName: string; claimCount: number; claimants: Set<string>; coinsSpent: number }
+    >();
+    for (const r of activeClaims) {
+      const sid = r.structureId ?? userById.get(r.userId)?.structureId ?? 'unassigned';
+      const sName = r.structureName ?? structureById.get(sid)?.name ?? 'General Organization';
+      const cur = deptMap.get(sid) ?? {
+        structureId: sid,
+        structureName: sName,
+        claimCount: 0,
+        claimants: new Set<string>(),
+        coinsSpent: 0,
+      };
+      cur.claimCount += 1;
+      cur.claimants.add(r.userId);
+      cur.coinsSpent += r.coinCost;
+      deptMap.set(sid, cur);
+    }
+
+    // 14-day engagement trend
+    const todayStartMs = startOfUtcDayMs(Date.now());
+    const engagementTrend: BenefitsAnalyticsSummary['engagementTrend'] = [];
+    for (let offset = 13; offset >= 0; offset--) {
+      const dayKey = toUtcDayKey(todayStartMs - offset * 86_400_000);
+      const dayClaims = activeClaims.filter((r) => toUtcDayKey(r.requestedAt) === dayKey);
+      engagementTrend.push({
+        date: dayKey,
+        claims: dayClaims.length,
+        coinsSpent: dayClaims.reduce((sum, r) => sum + r.coinCost, 0),
+        activeClaimants: new Set(dayClaims.map((r) => r.userId)).size,
+      });
+    }
+
+    // Funding type breakdown
+    const fundingOrder: BenefitFundingType[] = [
+      'employer_funded',
+      'third_party_voucher',
+      'non_monetary_privilege',
+    ];
+    const fundingMap = new Map<
+      BenefitFundingType,
+      { benefitType: BenefitFundingType; count: number; coinsSpent: number; recordedCostUsd: number }
+    >(
+      fundingOrder.map((bt) => [bt, { benefitType: bt, count: 0, coinsSpent: 0, recordedCostUsd: 0 }])
+    );
+    for (const r of activeClaims) {
+      const item = itemById.get(r.rewardId);
+      const bt = sanitizeBenefitFundingType(
+        r.benefitType ?? item?.benefitType,
+        r.category ?? item?.category ?? 'Recognition & Team Benefits',
+        item?.providerType
+      );
+      const cur = fundingMap.get(bt)!;
+      cur.count += 1;
+      cur.coinsSpent += r.coinCost;
+      cur.recordedCostUsd = Math.round((cur.recordedCostUsd + resolveCostUsd(r)) * 100) / 100;
+    }
+
+    return {
+      organizationId: organization.id,
+      totalRedemptions: activeClaims.length,
+      pendingApprovalCount: pendingClaims.length,
+      fulfilledCount: fulfilledClaims.length,
+      cancelledOrRejectedCount,
+      totalCoinsRedeemed: activeClaims.reduce((sum, r) => sum + r.coinCost, 0),
+      hasRecordedFinancialCosts,
+      outstandingLiabilitiesUsd,
+      fulfilledSpendUsd,
+      monthlyCashBudgetUsd,
+      budgetUtilizationPct,
+      mostPopularBenefits: Array.from(popularMap.values())
+        .sort((a, b) => b.claimCount - a.claimCount || b.coinsSpent - a.coinsSpent)
+        .slice(0, 8),
+      departmentParticipation: Array.from(deptMap.values())
+        .map((d) => ({
+          structureId: d.structureId,
+          structureName: d.structureName,
+          claimCount: d.claimCount,
+          uniqueClaimants: d.claimants.size,
+          coinsSpent: d.coinsSpent,
+        }))
+        .sort((a, b) => b.claimCount - a.claimCount),
+      engagementTrend,
+      fundingTypeBreakdown: Array.from(fundingMap.values()),
+    };
+  }
+
+  getBenefitsAnalytics(actorId: string, targetOrgId?: string): BenefitsAnalyticsSummary {
+    const db = this.store.read();
+    const actor = db.users.find((u) => u.id === actorId);
+    if (!actor) throw new ApiHttpError(404, 'ACTOR_NOT_FOUND', 'User not found.');
+    this.assertNotPlatformOwnerOnCustomerOps(actor, 'organization benefits analytics', targetOrgId);
+    const canView =
+      isBusinessOwner(actor.role) ||
+      isFullOrgAdmin(actor.role) ||
+      isScopedLead(actor.role) ||
+      hasOrgAdminPermission(actor, 'view_analytics') ||
+      hasGranularPermission(actor, 'analytics:view_org') ||
+      hasGranularPermission(actor, 'analytics:view_team');
+    if (!canView) {
+      this.failAuthz(
+        actor.id,
+        403,
+        'PERMISSION_DENIED',
+        'Analytics permission is required to view corporate benefits analytics.'
+      );
+    }
+    const orgId = this.resolveEffectiveOrgIdChecked(actor, targetOrgId);
+    const organization = db.organizations.find((o) => o.id === orgId);
+    if (!organization) throw new ApiHttpError(404, 'ORG_NOT_FOUND', 'Organization not found.');
+
+    const isOrgWide = isFullOrgAdmin(actor.role) && !actor.customPermissions?.teamScopedOnly;
+    if (isOrgWide) {
+      return this.computeBenefitsAnalyticsFromDb(db, organization);
+    }
+    const authorizedIds = getAuthorizedStructureIds(db, actor, organization.id);
+    const scopedUserIds = new Set(
+      db.users
+        .filter(
+          (u) =>
+            u.organizationId === organization.id &&
+            Boolean(u.structureId) &&
+            authorizedIds.includes(u.structureId!)
+        )
+        .map((u) => u.id)
+    );
+    return this.computeBenefitsAnalyticsFromDb(db, organization, scopedUserIds);
   }
 
   async resolveRedemption(
@@ -6628,6 +8046,13 @@ export class FocusBackendService {
     if (!email.includes('@') || email.length < 5 || displayName.length < 2) {
       throw new ApiHttpError(400, 'INVALID_INPUT', 'Valid display name and email are required.');
     }
+    if (isReservedRootOwnerEmail(email)) {
+      throw new ApiHttpError(
+        403,
+        'RESERVED_ROOT_OWNER_EMAIL',
+        'The official Root Platform Owner email cannot be created inside a customer organization.'
+      );
+    }
     if (!VALID_APP_ROLES.has(input.role)) {
       throw new ApiHttpError(400, 'INVALID_ROLE', 'Specified role is not recognized.');
     }
@@ -6636,6 +8061,7 @@ export class FocusBackendService {
       this.ensureSecurityCollections(db);
       const actor = db.users.find((u) => u.id === actorId);
       if (!actor) throw new ApiHttpError(404, 'ACTOR_NOT_FOUND', 'Actor not found.');
+      this.assertNotPlatformOwnerOnCustomerOps(actor, 'organization employee creation');
       const canInviteByDelegation =
         Boolean(actor.customPermissions?.delegation?.canInviteEmployees) &&
         (input.role === 'work:employee' || input.role === 'work:customer');
@@ -6950,6 +8376,16 @@ export class FocusBackendService {
       this.ensureSecurityCollections(db);
       const actor = db.users.find((u) => u.id === actorId);
       if (!actor) throw new ApiHttpError(404, 'ACTOR_NOT_FOUND', 'Actor not found.');
+      this.assertNotPlatformOwnerOnCustomerOps(actor, 'organization employee directory', targetUserId);
+      if (targetUserId === actor.id && patch.role && patch.role !== actor.role) {
+        this.failAuthz(
+          actor.id,
+          403,
+          'SELF_ROLE_CHANGE_DENIED',
+          'Users cannot modify or escalate their own role.',
+          targetUserId
+        );
+      }
       const canEditUser =
         hasOrgAdminPermission(actor, 'manage_users') ||
         hasGranularPermission(actor, 'users:edit') ||
@@ -7152,6 +8588,7 @@ export class FocusBackendService {
       this.ensureSecurityCollections(db);
       const actor = db.users.find((u) => u.id === actorId);
       if (!actor) throw new ApiHttpError(404, 'ACTOR_NOT_FOUND', 'Actor not found.');
+      this.assertNotPlatformOwnerOnCustomerOps(actor, 'organization employee deletion', targetUserId);
       if (!hasOrgAdminPermission(actor, 'manage_users') && !hasGranularPermission(actor, 'users:suspend')) {
         this.failAuthz(
           actor.id,
@@ -7255,6 +8692,7 @@ export class FocusBackendService {
     await this.store.update((db) => {
       const actor = db.users.find((u) => u.id === actorId);
       if (!actor) throw new ApiHttpError(404, 'ACTOR_NOT_FOUND', 'Actor not found.');
+      this.assertNotPlatformOwnerOnCustomerOps(actor, 'customer internal organization settings', patch.organizationId);
       if (!hasOrgAdminPermission(actor, 'manage_settings') && !hasGranularPermission(actor, 'org:edit_settings')) {
         this.failAuthz(
           actor.id,
@@ -7518,6 +8956,11 @@ export class FocusBackendService {
   }
 
   listTasks(actorId: string, requestedOrgId?: string) {
+    const db = this.store.read();
+    const actor = db.users.find((u) => u.id === actorId);
+    if (actor) {
+      this.assertNotPlatformOwnerOnCustomerOps(actor, 'customer operational tasks');
+    }
     const workspace = this.getWorkspaceForUser(actorId, requestedOrgId);
     return { tasks: workspace.tasks, goals: workspace.goals };
   }
@@ -7547,6 +8990,7 @@ export class FocusBackendService {
       if (!Array.isArray(db.tasks)) db.tasks = [];
       const actor = db.users.find((u) => u.id === actorId);
       if (!actor) throw new ApiHttpError(404, 'ACTOR_NOT_FOUND', 'User not found.');
+      this.assertNotPlatformOwnerOnCustomerOps(actor, 'customer operational tasks');
       const orgId = this.resolveEffectiveOrgIdChecked(actor, input.targetOrgId);
       const org = db.organizations.find((o) => o.id === orgId);
       if (!org) throw new ApiHttpError(404, 'ORG_NOT_FOUND', 'Organization not found.');
@@ -8724,6 +10168,7 @@ export class FocusBackendService {
     const db = this.store.read();
     const actor = db.users.find((u) => u.id === actorId);
     if (!actor) throw new ApiHttpError(404, 'ACTOR_NOT_FOUND', 'Actor not found.');
+    this.assertNotPlatformOwnerOnCustomerOps(actor, 'organization employee performance analytics', filters.orgId);
     const canViewAnalyticsPerm =
       hasGranularPermission(actor, 'analytics:view_team') ||
       hasGranularPermission(actor, 'analytics:view_org');
@@ -8755,6 +10200,7 @@ export class FocusBackendService {
     const db = this.store.read();
     const actor = db.users.find((u) => u.id === actorId);
     if (!actor) throw new ApiHttpError(404, 'ACTOR_NOT_FOUND', 'Actor not found.');
+    this.assertNotPlatformOwnerOnCustomerOps(actor, 'organization operational analytics export', requestedOrgId);
     const canExportPerm = hasGranularPermission(actor, 'analytics:export_reports');
     if (!isStaffOrAdmin(actor.role) && !canExportPerm) {
       this.failAuthz(
@@ -8856,7 +10302,11 @@ export class FocusBackendService {
     period: 'monthly' | 'quarterly' | 'yearly' = 'monthly',
     nowMs: number = Date.now()
   ): SubscriptionReportMetrics {
-    const subs = db.subscriptions ?? [];
+    const rootPlatformOrgIds = new Set(
+      db.users.filter((u) => u.role === 'platform:platform_admin').map((u) => u.organizationId)
+    );
+    const allSubs = db.subscriptions ?? [];
+    const subs = allSubs.filter((s) => !(rootPlatformOrgIds.has(s.organizationId) && s.monthlyPriceUsd === 0));
     const payments = db.subscriptionPayments ?? [];
     const history = db.subscriptionHistory ?? [];
     const nowDate = new Date(nowMs);
@@ -8864,6 +10314,7 @@ export class FocusBackendService {
     const activeBusinesses = subs.filter(
       (s) => s.status === 'active' || s.status === 'trialing'
     ).length;
+    const trialSubscriptions = subs.filter((s) => Boolean(s.isTrial) || s.status === 'trialing').length;
     const suspendedSubscriptions = subs.filter((s) => s.status === 'suspended').length;
     const expiredSubscriptions = subs.filter((s) => s.status === 'expired').length;
     const cancelledSubscriptions = subs.filter((s) => s.status === 'cancelled').length;
@@ -8896,6 +10347,9 @@ export class FocusBackendService {
 
     const monthStartMs = nowMs - 30 * 86_400_000;
     const yearStartMs = nowMs - 365 * 86_400_000;
+    const totalRevenueUsd = Math.round(
+      payments.filter((p) => p.status === 'paid').reduce((sum, p) => sum + p.amountUsd, 0)
+    );
     const monthlyRevenueUsd = Math.round(
       payments
         .filter((p) => p.status === 'paid' && Date.parse(p.paidAt || p.createdAt) >= monthStartMs)
@@ -8907,15 +10361,43 @@ export class FocusBackendService {
         .reduce((sum, p) => sum + p.amountUsd, 0)
     );
 
+    // MRR includes strictly paying active/grace subscriptions (NEVER trials or $0 root anchor)
     const mrrUsd = Math.round(
       subs
-        .filter((s) => s.status === 'active' || s.status === 'trialing' || s.status === 'grace_period')
+        .filter(
+          (s) =>
+            !s.isTrial &&
+            s.status !== 'trialing' &&
+            (s.status === 'active' || s.status === 'grace_period') &&
+            s.monthlyPriceUsd > 0
+        )
         .reduce((sum, s) => sum + s.monthlyPriceUsd, 0)
     );
     const arrUsd = Math.round(mrrUsd * 12);
     const outstandingPaymentsUsd = Math.round(
       subs.reduce((sum, s) => sum + Math.max(0, s.outstandingBalanceUsd || 0), 0)
     );
+    const payingOrganizationsCount = subs.filter(
+      (s) =>
+        !s.isTrial &&
+        s.status !== 'trialing' &&
+        (s.status === 'active' || s.status === 'grace_period') &&
+        s.paymentStatus === 'paid'
+    ).length;
+    const unpaidOrganizationsCount = subs.filter(
+      (s) =>
+        !s.isTrial &&
+        (s.paymentStatus === 'overdue' ||
+          s.paymentStatus === 'failed' ||
+          s.paymentStatus === 'pending' ||
+          s.outstandingBalanceUsd > 0)
+    ).length;
+    const failedPayments = payments.filter((p) => p.status === 'failed');
+    const failedPaymentsCount = failedPayments.length;
+    const failedPaymentsUsd = Math.round(failedPayments.reduce((sum, p) => sum + p.amountUsd, 0));
+    const totalBusinessOwnersCount = db.users.filter(
+      (u) => u.role === 'work:owner' || u.role === 'school:admin'
+    ).length;
 
     const buckets: Array<{ label: string; startMs: number; endMs: number }> = [];
     if (period === 'yearly') {
@@ -8999,7 +10481,10 @@ export class FocusBackendService {
             const created = Date.parse(s.originalStartDate || s.createdAt);
             return (
               created <= b.endMs &&
-              (s.status === 'active' || s.status === 'trialing' || s.status === 'grace_period')
+              !s.isTrial &&
+              s.status !== 'trialing' &&
+              (s.status === 'active' || s.status === 'grace_period') &&
+              s.monthlyPriceUsd > 0
             );
           })
           .reduce((sum, s) => sum + s.monthlyPriceUsd, 0)
@@ -9036,9 +10521,16 @@ export class FocusBackendService {
         cancellationRatePct,
         monthlyRevenueUsd,
         annualRevenueUsd,
+        totalRevenueUsd,
         mrrUsd,
         arrUsd,
         outstandingPaymentsUsd,
+        trialSubscriptions,
+        payingOrganizationsCount,
+        unpaidOrganizationsCount,
+        failedPaymentsCount,
+        failedPaymentsUsd,
+        totalBusinessOwnersCount,
       },
       charts: {
         customerGrowthOverTime,
@@ -9532,6 +11024,7 @@ export class FocusBackendService {
         | 'grant_grace_period'
         | 'reactivate'
         | 'record_payment'
+        | 'record_failed_payment'
         | 'mark_unpaid'
         | 'update_settings';
       reason?: string;
@@ -9553,6 +11046,20 @@ export class FocusBackendService {
     },
     sid?: string
   ) {
+    const preSnap = this.store.read();
+    const preActor = preSnap.users.find((u) => u.id === actorId);
+    if (!preActor) {
+      throw new ApiHttpError(404, 'ACTOR_NOT_FOUND', 'Actor not found.');
+    }
+    if (!isPlatformAdmin(preActor.role)) {
+      this.failAuthz(
+        preActor.id,
+        403,
+        'SUBSCRIPTION_OWNER_REQUIRED',
+        'Only the Root Platform Owner can modify customer subscriptions.'
+      );
+    }
+
     const cleanReason = (payload.reason ?? '').trim();
     const requiresReasonActions = new Set([
       'suspend',
@@ -9860,6 +11367,32 @@ export class FocusBackendService {
             createdAt: now,
           });
           historyAction = 'payment_marked_unpaid';
+          break;
+        }
+        case 'record_failed_payment': {
+          const failedAmt = Math.max(1, Math.round(payload.paymentAmountUsd ?? sub.contractPriceUsd));
+          sub.paymentStatus = 'failed';
+          sub.outstandingBalanceUsd += failedAmt;
+          if (!Array.isArray(db.subscriptionPayments)) db.subscriptionPayments = [];
+          db.subscriptionPayments.unshift({
+            id: generateId('pay'),
+            subscriptionId: sub.id,
+            organizationId: org.id,
+            amountUsd: failedAmt,
+            currency: 'USD',
+            status: 'failed',
+            billingPeriodStart: sub.startDate,
+            billingPeriodEnd: sub.endDate,
+            dueDate: now,
+            method: payload.paymentMethod ?? 'card',
+            invoiceNumber: `INV-${now.slice(0, 4)}-${Math.floor(1000 + Math.random() * 9000)}`,
+            notes: defaultReason || 'Recorded failed payment attempt.',
+            recordedById: actor.id,
+            recordedByName: actor.displayName,
+            createdAt: now,
+          });
+          historyAction = 'payment_marked_unpaid';
+          defaultReason = defaultReason || `Recorded failed payment of $${failedAmt}.`;
           break;
         }
         case 'update_settings': {
@@ -10351,6 +11884,20 @@ export class FocusBackendService {
     await this.store.update((db) => {
       const actor = db.users.find((u) => u.id === actorId);
       if (!actor) throw new ApiHttpError(404, 'ACTOR_NOT_FOUND', 'Actor not found.');
+      const rawPatch = patch as Record<string, unknown>;
+      if (
+        rawPatch.paymentStatus !== undefined ||
+        rawPatch.status !== undefined ||
+        rawPatch.amountPaidUsd !== undefined ||
+        rawPatch.providerTransactionId !== undefined
+      ) {
+        this.failAuthz(
+          actor.id,
+          403,
+          'PAYMENT_STATUS_CLIENT_FORBIDDEN',
+          'Payment and subscription status cannot be asserted directly by the client; verified payment webhooks or platform governance are required.'
+        );
+      }
       if (!isBusinessOwner(actor.role) && !isPlatformAdmin(actor.role) && actor.role !== 'school:admin') {
         this.failAuthz(
           actor.id,
@@ -10647,12 +12194,33 @@ export class FocusBackendService {
     await this.store.update((db) => {
       const actor = db.users.find((u) => u.id === actorId);
       if (!actor) throw new ApiHttpError(404, 'ACTOR_NOT_FOUND', 'Actor not found.');
+      const rawInput = input as Record<string, unknown>;
+      if (
+        rawInput.paymentStatus !== undefined ||
+        rawInput.status !== undefined ||
+        rawInput.amountPaidUsd !== undefined ||
+        rawInput.providerTransactionId !== undefined
+      ) {
+        this.failAuthz(
+          actor.id,
+          403,
+          'PAYMENT_STATUS_CLIENT_FORBIDDEN',
+          'Payment settlement status cannot be supplied by the client.'
+        );
+      }
       if (!isBusinessOwner(actor.role) && !isPlatformAdmin(actor.role) && actor.role !== 'school:admin') {
         this.failAuthz(
           actor.id,
           403,
           'BILLING_OWNER_ONLY',
           'Only the Business Owner or platform administrator can renew subscriptions.'
+        );
+      }
+      if (!isPlatformAdmin(actor.role) && isPaymentGatewayStrictMode()) {
+        throw new ApiHttpError(
+          402,
+          'PAYMENT_GATEWAY_VERIFICATION_REQUIRED',
+          'Live subscription renewals must be confirmed through a cryptographically verified payment gateway webhook.'
         );
       }
       const orgId = this.resolveEffectiveOrgIdChecked(actor, input.targetOrgId);
@@ -10823,6 +12391,7 @@ export class FocusBackendService {
     const db = this.store.read();
     const actor = db.users.find((u) => u.id === actorId);
     if (!actor) throw new ApiHttpError(404, 'ACTOR_NOT_FOUND', 'Actor not found.');
+    this.assertNotPlatformOwnerOnCustomerOps(actor, 'customer schedules and timetables', targetOrgId);
     const orgId = getEffectiveOrgId(actor, targetOrgId);
     const org = db.organizations.find((o) => o.id === orgId);
     if (!org || org.domain !== 'school') {
@@ -12194,6 +13763,7 @@ export class FocusBackendService {
     const db = this.store.read();
     const actor = db.users.find((u) => u.id === actorId);
     if (!actor) throw new ApiHttpError(404, 'ACTOR_NOT_FOUND', 'Actor not found.');
+    this.assertNotPlatformOwnerOnCustomerOps(actor, 'employee/student GPS monitoring and attendance', targetOrgId);
     if (!isStaffOrAdmin(actor.role)) {
       throw new ApiHttpError(403, 'STAFF_REQUIRED', 'Staff or school administrator access required.');
     }
@@ -12448,7 +14018,7 @@ export class FocusBackendService {
         actor.id,
         403,
         'PLATFORM_ADMIN_REQUIRED',
-        'Platform Control Center is restricted to authorized Super Administrators.'
+        'Platform Control Center is restricted to authorized Root Platform Owners.'
       );
     }
 
@@ -12462,11 +14032,14 @@ export class FocusBackendService {
       .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
       .map((inv) => this.sanitizeInvitationSummary(db, inv));
 
-    const organizations = db.organizations.map((org) => {
+    // Strictly commercial organization view — NEVER expose employee directories, operational stats, or GPS/focus metrics
+    const customerOrgs = db.organizations.filter((o) => o.id !== actor.organizationId);
+    const organizations = customerOrgs.map((org) => {
       const orgUsers = db.users.filter((u) => u.organizationId === org.id);
       const sub = (db.subscriptions ?? []).find((s) => s.organizationId === org.id);
+      // Only commercial Business Owner contacts (NEVER regular employees or team managers)
       const ownersAndAdmins = orgUsers
-        .filter((u) => u.role === 'work:owner' || u.role === 'work:admin' || u.role === 'school:admin')
+        .filter((u) => u.role === 'work:owner' || u.role === 'school:admin')
         .map(sanitizeUser);
       return {
         organization: org,
@@ -12478,35 +14051,907 @@ export class FocusBackendService {
       };
     });
 
-    const recentAuditLogs = db.auditLogs.slice(0, 200);
+    const nonOwnerMemberEmails = new Set(
+      db.users
+        .filter(
+          (u) =>
+            u.role !== 'platform:platform_admin' &&
+            u.role !== 'work:owner' &&
+            u.role !== 'school:admin'
+        )
+        .map((u) => u.email.toLowerCase())
+    );
+    const redactAuditForPlatformOwner = (entry: AuditLogRecord): AuditLogRecord => {
+      const isNonOwnerMember =
+        entry.actorRole !== 'platform:platform_admin' &&
+        entry.actorRole !== 'work:owner' &&
+        entry.actorRole !== 'school:admin';
+      let sanitizedSummary = entry.summary ?? '';
+      for (const memberEmail of nonOwnerMemberEmails) {
+        if (sanitizedSummary.toLowerCase().includes(memberEmail)) {
+          sanitizedSummary = sanitizedSummary.replace(
+            new RegExp(memberEmail.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'),
+            '[redacted-tenant-member]'
+          );
+        }
+      }
+      return {
+        ...entry,
+        actorEmail: isNonOwnerMember ? '[redacted-tenant-member]' : entry.actorEmail,
+        summary: sanitizedSummary,
+      };
+    };
+
+    const platformAuditLogs = db.auditLogs
+      .filter(
+        (a) =>
+          a.action.startsWith('PLATFORM_') ||
+          a.action.startsWith('SECURITY_') ||
+          a.action.startsWith('BUSINESS_') ||
+          a.action.startsWith('SUBSCRIPTION_')
+      )
+      .slice(0, 200)
+      .map(redactAuditForPlatformOwner);
     const recentSecurityEvents = db.auditLogs
       .filter((a) => a.action.startsWith('SECURITY_') || a.action === 'PLATFORM_STEP_UP_FAILED')
-      .slice(0, 100);
+      .slice(0, 100)
+      .map(redactAuditForPlatformOwner);
 
     const businessOnboardingInvites = (db.businessOnboardingInvites ?? [])
       .slice()
       .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
       .map((inv) => this.sanitizeBusinessOnboardingInvite(db, inv, Date.now()));
 
+    const subMetrics = this.computeSubscriptionAnalytics(db, 'monthly', Date.now());
+    const businessOwners = this.buildPlatformBusinessOwnersList(db);
+
     return {
       isRootSuperAdmin: Boolean(actor.isRootSuperAdmin),
+      officialRootOwnerEmail: db.platformSettings?.officialRootOwnerEmail ?? getOfficialRootOwnerEmail(),
       platformSettings: db.platformSettings,
       platformPlans: db.platformPlans ?? DEFAULT_PLATFORM_PLANS,
       superAdmins,
       pendingSuperAdminInvites,
       businessOnboardingInvites,
       organizations,
+      businessOwners,
       auditChain: verifyAuditChain(db.auditLogs),
       recentSecurityEvents,
-      recentAuditLogs,
+      recentAuditLogs: platformAuditLogs,
       metrics: {
-        totalOrganizations: db.organizations.length,
-        activeOrganizations: db.organizations.filter((o) => (o.subscriptionStatus === 'active' || o.subscriptionStatus === 'trialing') && !o.accessBlocked).length,
-        suspendedOrganizations: db.organizations.filter((o) => o.subscriptionStatus === 'suspended' || o.accessBlocked).length,
+        totalOrganizations: customerOrgs.length,
+        activeOrganizations: customerOrgs.filter(
+          (o) => (o.subscriptionStatus === 'active' || o.subscriptionStatus === 'trialing') && !o.accessBlocked
+        ).length,
+        suspendedOrganizations: customerOrgs.filter(
+          (o) => o.subscriptionStatus === 'suspended' || o.accessBlocked
+        ).length,
         totalUsers: db.users.length,
-        totalFocusMinutes: db.users.reduce((sum, u) => sum + u.monthlyFocusedMinutes, 0),
+        totalBusinessOwners: businessOwners.length,
+        activeSubscriptions: subMetrics.kpis.activeBusinesses,
+        trialSubscriptions: subMetrics.kpis.trialSubscriptions ?? 0,
+        expiredSubscriptions: subMetrics.kpis.expiredSubscriptions,
+        cancelledSubscriptions: subMetrics.kpis.cancelledSubscriptions,
+        payingOrganizations: subMetrics.kpis.payingOrganizationsCount ?? 0,
+        unpaidOrganizations: subMetrics.kpis.unpaidOrganizationsCount ?? 0,
+        mrrUsd: subMetrics.kpis.mrrUsd,
+        arrUsd: subMetrics.kpis.arrUsd,
+        totalRevenueUsd: subMetrics.kpis.totalRevenueUsd ?? 0,
+        totalFocusMinutes: 0,
         totalSecurityDenials: recentSecurityEvents.length,
       },
+    };
+  }
+
+  private buildPlatformBusinessOwnersList(db: FocusDatabaseSchema): PlatformBusinessOwnerItem[] {
+    const owners = db.users
+      .filter((u) => u.role === 'work:owner' || u.role === 'school:admin')
+      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+
+    return owners.map((owner) => {
+      const org = db.organizations.find((o) => o.id === owner.organizationId);
+      const sub = (db.subscriptions ?? []).find((s) => s.organizationId === owner.organizationId);
+      const securityEvents = db.auditLogs
+        .filter(
+          (a) =>
+            (a.actorId === owner.id || a.targetId === owner.id) &&
+            (a.action.startsWith('SECURITY_') ||
+              a.action.startsWith('PLATFORM_') ||
+              a.action === 'AUTH_LOGIN_LOCKED' ||
+              a.action === 'AUTH_PASSWORD_CHANGED')
+        )
+        .slice(0, 10);
+      return {
+        user: sanitizeUser(owner),
+        organizationId: owner.organizationId,
+        organizationName: org?.name ?? 'Unassigned Organization',
+        organizationStatus: org?.subscriptionStatus ?? 'active',
+        organizationAccessBlocked: Boolean(org?.accessBlocked),
+        subscriptionPlan: sub?.planName ?? org?.subscriptionPlan ?? 'Standard',
+        subscriptionStatus: sub?.status ?? org?.subscriptionStatus ?? 'active',
+        paymentStatus: sub?.paymentStatus ?? 'pending',
+        monthlyPriceUsd: sub?.monthlyPriceUsd ?? org?.monthlyPriceEstimate ?? 0,
+        recentSecurityEvents: securityEvents,
+      };
+    });
+  }
+
+  listPlatformBusinessOwners(actorId: string): PlatformBusinessOwnerItem[] {
+    const db = this.store.read();
+    const actor = db.users.find((u) => u.id === actorId);
+    if (!actor) throw new ApiHttpError(404, 'ACTOR_NOT_FOUND', 'Actor not found.');
+    if (!isPlatformAdmin(actor.role)) {
+      this.failAuthz(
+        actor.id,
+        403,
+        'PLATFORM_ADMIN_REQUIRED',
+        'Business Owner directory is restricted strictly to the Root Platform Owner.'
+      );
+    }
+    return this.buildPlatformBusinessOwnersList(db);
+  }
+
+  async createPlatformOrganization(
+    actorId: string,
+    input: {
+      name: string;
+      tagline?: string;
+      countryCode?: string;
+      currency?: SupportedCurrency;
+      timezone?: string;
+      planTier?: SubscriptionPlanTier;
+      billingCycle?: SubscriptionBillingCycle;
+      monthlyPriceUsd?: number;
+      seatLimit?: number;
+      isTrial?: boolean;
+      startTrial?: boolean;
+      trialDays?: number;
+      contactName?: string;
+      contactEmail?: string;
+      contactPhone?: string;
+      generateBusinessOwnerInvite?: boolean;
+      generateOwnerInvite?: boolean;
+      intendedOwnerEmail?: string;
+      inviteExpiresInDays?: number;
+      recordInitialPayment?: boolean;
+      initialPaymentAmountUsd?: number;
+      stepUpPassword?: string;
+    },
+    sid?: string
+  ) {
+    const snap = this.store.read();
+    const snapActor = snap.users.find((u) => u.id === actorId);
+    if (!snapActor) throw new ApiHttpError(404, 'ACTOR_NOT_FOUND', 'Actor not found.');
+    if (!isPlatformAdmin(snapActor.role) || !snapActor.isRootSuperAdmin) {
+      this.failAuthz(
+        actorId,
+        403,
+        'ROOT_SUPER_ADMIN_ONLY',
+        'Only the verified Root Platform Owner can create customer organizations.'
+      );
+    }
+
+    const orgName = (input.name ?? '').trim();
+    if (orgName.length < 2) {
+      throw new ApiHttpError(400, 'INVALID_ORG_NAME', 'Organization name must be at least 2 characters.');
+    }
+    const contactEmail = input.contactEmail?.trim().toLowerCase() || '';
+    if (contactEmail && (!contactEmail.includes('@') || contactEmail.length < 5)) {
+      throw new ApiHttpError(400, 'INVALID_EMAIL', 'Please provide a valid commercial contact email.');
+    }
+
+    const result = await this.store.update((db) => {
+      this.ensureSecurityCollections(db);
+      const actor = db.users.find((u) => u.id === actorId);
+      if (!actor || !isPlatformAdmin(actor.role) || !actor.isRootSuperAdmin) {
+        throw new ApiHttpError(403, 'ROOT_SUPER_ADMIN_ONLY', 'Root Platform Owner required.');
+      }
+      this.assertSuperAdminStepUp(db, actor, sid, input.stepUpPassword);
+
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const plans = db.platformPlans && db.platformPlans.length > 0 ? db.platformPlans : DEFAULT_PLATFORM_PLANS;
+      const planTier: SubscriptionPlanTier =
+        input.planTier === 'starter' || input.planTier === 'growth' || input.planTier === 'enterprise'
+          ? input.planTier
+          : 'growth';
+      const selectedPlan = plans.find((p) => p.tier === planTier) ?? plans[0]!;
+      const billingCycle: SubscriptionBillingCycle =
+        input.billingCycle === 'annual' || input.billingCycle === 'quarterly' ? input.billingCycle : 'monthly';
+      const isTrial = Boolean(input.isTrial ?? input.startTrial);
+      const trialDays = Math.max(1, Math.min(90, Math.round(input.trialDays ?? db.platformSettings?.defaultTrialDays ?? 14)));
+      const seatLimit = Math.max(
+        5,
+        Math.min(25_000, Math.round(input.seatLimit ?? selectedPlan.includedSeats))
+      );
+      const monthlyPriceUsd =
+        typeof input.monthlyPriceUsd === 'number' && Number.isFinite(input.monthlyPriceUsd)
+          ? Math.max(0, Math.round(input.monthlyPriceUsd))
+          : selectedPlan.monthlyPriceUsd;
+      const contractPriceUsd = isTrial ? 0 : computeContractTotalUsd(monthlyPriceUsd, billingCycle);
+      const endIso = isTrial
+        ? new Date(nowMs + trialDays * 86_400_000).toISOString()
+        : addBillingCycleIso(nowMs, billingCycle);
+
+      const orgId = generateId('wrk');
+      const org: OrganizationRecord = {
+        id: orgId,
+        domain: 'work',
+        ageGroupTier: 'university_adult',
+        name: orgName,
+        tagline: (input.tagline ?? '').trim() || 'Enterprise FOCUS Rewards Organization',
+        countryCode: (input.countryCode ?? 'US').trim().toUpperCase().slice(0, 3) || 'US',
+        currency: input.currency ?? 'USD',
+        timezone: (input.timezone ?? 'UTC').trim() || 'UTC',
+        brandAccent: '#D4AF37',
+        subscriptionPlan: selectedPlan.name,
+        subscriptionStatus: isTrial ? 'trialing' : input.recordInitialPayment ? 'active' : 'pending_payment',
+        accessBlocked: false,
+        adminName: (input.contactName ?? '').trim() || 'Pending Business Owner',
+        adminEmail: contactEmail || `pending-${orgId}@unassigned.local`,
+        contactPhone: (input.contactPhone ?? '').trim(),
+        monthlyPriceEstimate: monthlyPriceUsd,
+        seatLimit,
+        workSchedule: {
+          enforceSchedule: false,
+          startTime: '09:00',
+          endTime: '18:00',
+          workDays: [1, 2, 3, 4, 5],
+        },
+        pointsConfig: {
+          pointsPerMinute: 1,
+          dailyGoalBonus: 25,
+          welcomeBonus: 50,
+          requireReasonOnDeduct: true,
+        },
+        securityConfig: {
+          allowSelfRegistration: false,
+          sessionLockEnforced: true,
+          strictPrivacyD308: true,
+        },
+        featuresConfig: {
+          streaksEnabled: true,
+          requireTaskApproval: true,
+          allowGroupTasks: true,
+        },
+        interruptionPolicy: {
+          mode: 'pause_and_register',
+          gracePeriodSeconds: 5,
+          maxInterruptionsPerSession: 3,
+          autoCloseOnExceeded: false,
+        },
+        createdAt: nowIso,
+      };
+      db.organizations.push(org);
+
+      // Default team structure inside the newly provisioned isolated workspace
+      db.structures.push({
+        id: generateId('team'),
+        organizationId: org.id,
+        domain: 'work',
+        structureType: 'department',
+        name: 'General Operations',
+        active: true,
+        participantCount: 0,
+        weeklyAggregateMinutes: 0,
+        goalParticipationRate: 0,
+        healthyBreakRate: 100,
+        createdAt: nowIso,
+      });
+
+      const subId = generateId('sub');
+      const paidNow = Boolean(!isTrial && input.recordInitialPayment);
+      const paidAmount = paidNow
+        ? Math.max(1, Math.round(input.initialPaymentAmountUsd ?? contractPriceUsd))
+        : 0;
+
+      if (!Array.isArray(db.subscriptions)) db.subscriptions = [];
+      if (!Array.isArray(db.subscriptionContracts)) db.subscriptionContracts = [];
+      if (!Array.isArray(db.subscriptionPayments)) db.subscriptionPayments = [];
+
+      const sub: TenantSubscriptionRecord = {
+        id: subId,
+        organizationId: org.id,
+        organizationName: org.name,
+        domain: 'work',
+        adminName: org.adminName ?? 'Pending Business Owner',
+        contactEmail: contactEmail || org.adminEmail || '',
+        contactPhone: org.contactPhone ?? '',
+        planName: selectedPlan.name,
+        planTier,
+        billingCycle,
+        monthlyPriceUsd,
+        contractPriceUsd,
+        currency: org.currency,
+        seatLimit,
+        originalStartDate: nowIso,
+        startDate: nowIso,
+        endDate: endIso,
+        status: isTrial ? 'trialing' : paidNow ? 'active' : 'pending_payment',
+        accessBlocked: false,
+        paymentStatus: isTrial ? 'pending' : paidNow ? 'paid' : 'pending',
+        outstandingBalanceUsd: isTrial ? 0 : paidNow ? 0 : contractPriceUsd,
+        blockWhenUnpaid: !isTrial,
+        autoRenew: !isTrial,
+        manualRenewalRequired: isTrial,
+        gracePeriodDays: isTrial ? 0 : 7,
+        expirationNotificationsEnabled: true,
+        notifiedThresholdsDays: [],
+        lastPaymentDate: paidNow ? nowIso : undefined,
+        nextBillingDate: endIso,
+        isTrial,
+        trialStartedAt: isTrial ? nowIso : undefined,
+        trialEndsAt: isTrial ? endIso : undefined,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      db.subscriptions.push(sub);
+
+      if (paidNow && paidAmount > 0) {
+        db.subscriptionPayments.unshift({
+          id: generateId('pay'),
+          subscriptionId: sub.id,
+          organizationId: org.id,
+          amountUsd: paidAmount,
+          currency: 'USD',
+          status: 'paid',
+          billingPeriodStart: nowIso,
+          billingPeriodEnd: endIso,
+          dueDate: nowIso,
+          paidAt: nowIso,
+          method: 'wire_transfer',
+          invoiceNumber: `INV-${nowIso.slice(0, 4)}-${Math.floor(1000 + Math.random() * 9000)}`,
+          notes: 'Initial subscription payment recorded by Root Platform Owner.',
+          recordedById: actor.id,
+          recordedByName: actor.displayName,
+          createdAt: nowIso,
+        });
+      }
+
+      appendSubscriptionHistory(db, {
+        subscriptionId: sub.id,
+        organizationId: org.id,
+        organizationName: org.name,
+        action: 'created',
+        actorId: actor.id,
+        actorName: actor.displayName,
+        actorRole: actor.role,
+        reason: `Customer organization "${org.name}" created by Root Platform Owner (${selectedPlan.name}, ${isTrial ? `trial ${trialDays}d` : `$${monthlyPriceUsd}/mo`}).`,
+        newValues: {
+          planName: selectedPlan.name,
+          monthlyPriceUsd,
+          seatLimit,
+          status: sub.status,
+        },
+        createdAt: nowIso,
+      });
+
+      let generatedInvite: { invite: BusinessOnboardingInviteSummary; code: string; token: string } | null = null;
+      if (input.generateBusinessOwnerInvite ?? input.generateOwnerInvite) {
+        const rawCode = generateReadableAccessCode('BIZ');
+        const rawToken = generateOpaqueToken(24);
+        const expDays = Math.max(1, Math.min(365, Math.round(input.inviteExpiresInDays ?? 14)));
+        const inviteIntendedEmail = (input.intendedOwnerEmail ?? contactEmail ?? '').trim().toLowerCase() || undefined;
+        const invRec: BusinessOnboardingInviteRecord = {
+          id: generateId('binv'),
+          codeHash: hashOpaqueSecret(normalizeAccessCode(rawCode)),
+          tokenHash: hashOpaqueSecret(rawToken),
+          codeEncrypted: encryptOpaqueSecret(rawCode),
+          tokenEncrypted: encryptOpaqueSecret(rawToken),
+          codePreview: `${rawCode.slice(0, 8)}-••••`,
+          targetOrganizationId: org.id,
+          targetOrganizationName: org.name,
+          intendedCompanyName: org.name,
+          intendedEmail: inviteIntendedEmail,
+          planTier,
+          seatLimit,
+          maxUses: 1,
+          usedCount: 0,
+          redeemedRegistrations: [],
+          status: 'pending',
+          expiresAt: new Date(nowMs + expDays * 86_400_000).toISOString(),
+          createdById: actor.id,
+          createdByName: actor.displayName,
+          createdAt: nowIso,
+          notes: `Organization-bound Business Owner invitation for ${org.name}`,
+        };
+        db.businessOnboardingInvites!.unshift(invRec);
+        generatedInvite = {
+          invite: this.sanitizeBusinessOnboardingInvite(db, invRec, nowMs),
+          code: rawCode,
+          token: rawToken,
+        };
+        appendAudit(
+          db,
+          actor,
+          'PLATFORM_BUSINESS_INVITE_CREATED',
+          `Issued org-bound Business Owner invite ${invRec.codePreview} for ${org.name} (${org.id})`,
+          actor.organizationId,
+          invRec.id,
+          { resourceType: 'business_invite' }
+        );
+      }
+
+      appendAudit(
+        db,
+        actor,
+        'PLATFORM_ORG_CREATED',
+        `Created customer organization "${org.name}" (${org.id}, plan=${selectedPlan.name}, seats=${seatLimit})`,
+        actor.organizationId,
+        org.id,
+        { resourceType: 'organization' }
+      );
+      this.rebuildTenantIndexes(db);
+
+      return { organization: org, subscription: sub, businessOwnerInvite: generatedInvite };
+    });
+
+    return {
+      ...result,
+      overview: this.getPlatformControlOverview(actorId),
+    };
+  }
+
+  async updatePlatformOrganizationCommercial(
+    actorId: string,
+    orgId: string,
+    patch: {
+      name?: string;
+      tagline?: string;
+      adminName?: string;
+      adminEmail?: string;
+      contactPhone?: string;
+      countryCode?: string;
+      currency?: SupportedCurrency;
+      timezone?: string;
+      customSubdomain?: string | null;
+      seatLimit?: number;
+      stepUpPassword?: string;
+    },
+    sid?: string
+  ) {
+    const snap = this.store.read();
+    const snapActor = snap.users.find((u) => u.id === actorId);
+    if (!snapActor) throw new ApiHttpError(404, 'ACTOR_NOT_FOUND', 'Actor not found.');
+    if (!isPlatformAdmin(snapActor.role) || !snapActor.isRootSuperAdmin) {
+      this.failAuthz(
+        actorId,
+        403,
+        'ROOT_SUPER_ADMIN_ONLY',
+        'Only the Root Platform Owner can edit commercial organization records.'
+      );
+    }
+
+    await this.store.update((db) => {
+      this.ensureSecurityCollections(db);
+      const actor = db.users.find((u) => u.id === actorId);
+      if (!actor || !isPlatformAdmin(actor.role) || !actor.isRootSuperAdmin) {
+        throw new ApiHttpError(403, 'ROOT_SUPER_ADMIN_ONLY', 'Root Platform Owner required.');
+      }
+      this.assertSuperAdminStepUp(db, actor, sid, patch.stepUpPassword);
+      const org = db.organizations.find((o) => o.id === orgId);
+      if (!org) throw new ApiHttpError(404, 'ORG_NOT_FOUND', 'Organization not found.');
+
+      if (typeof patch.name === 'string' && patch.name.trim().length >= 2) {
+        org.name = patch.name.trim();
+      }
+      if (typeof patch.tagline === 'string') {
+        org.tagline = patch.tagline.trim();
+      }
+      if (typeof patch.adminName === 'string' && patch.adminName.trim().length >= 2) {
+        org.adminName = patch.adminName.trim();
+      }
+      if (typeof patch.adminEmail === 'string' && patch.adminEmail.includes('@')) {
+        org.adminEmail = patch.adminEmail.trim().toLowerCase();
+      }
+      if (typeof patch.contactPhone === 'string') {
+        org.contactPhone = patch.contactPhone.trim();
+      }
+      if (typeof patch.countryCode === 'string' && patch.countryCode.trim().length >= 2) {
+        org.countryCode = patch.countryCode.trim().toUpperCase().slice(0, 3);
+      }
+      if (patch.currency) {
+        org.currency = patch.currency;
+      }
+      if (typeof patch.timezone === 'string' && patch.timezone.trim()) {
+        org.timezone = patch.timezone.trim();
+      }
+      if (patch.customSubdomain !== undefined) {
+        org.customSubdomain = patch.customSubdomain?.trim().toLowerCase() || undefined;
+      }
+      if (typeof patch.seatLimit === 'number' && Number.isFinite(patch.seatLimit)) {
+        org.seatLimit = Math.max(1, Math.min(25_000, Math.round(patch.seatLimit)));
+      }
+
+      const sub = (db.subscriptions ?? []).find((s) => s.organizationId === org.id);
+      if (sub) {
+        sub.organizationName = org.name;
+        sub.adminName = org.adminName ?? sub.adminName;
+        sub.contactEmail = org.adminEmail ?? sub.contactEmail;
+        sub.contactPhone = org.contactPhone ?? sub.contactPhone;
+        sub.seatLimit = org.seatLimit ?? sub.seatLimit;
+        sub.updatedAt = new Date().toISOString();
+      }
+
+      appendAudit(
+        db,
+        actor,
+        'PLATFORM_ORG_COMMERCIAL_UPDATED',
+        `Updated commercial details for organization "${org.name}" (${org.id})`,
+        actor.organizationId,
+        org.id,
+        { resourceType: 'organization' }
+      );
+    });
+
+    return this.getPlatformControlOverview(actorId);
+  }
+
+  async updatePlatformBusinessOwner(
+    actorId: string,
+    targetUserId: string,
+    input: {
+      action: 'suspend' | 'reactivate' | 'reassign_org';
+      targetOrganizationId?: string;
+      reason?: string;
+      stepUpPassword?: string;
+    },
+    sid?: string
+  ) {
+    const snap = this.store.read();
+    const snapActor = snap.users.find((u) => u.id === actorId);
+    if (!snapActor) throw new ApiHttpError(404, 'ACTOR_NOT_FOUND', 'Actor not found.');
+    if (!isPlatformAdmin(snapActor.role) || !snapActor.isRootSuperAdmin) {
+      this.failAuthz(
+        actorId,
+        403,
+        'ROOT_SUPER_ADMIN_ONLY',
+        'Only the Root Platform Owner can manage Business Owner accounts.'
+      );
+    }
+
+    await this.store.update((db) => {
+      this.ensureSecurityCollections(db);
+      const actor = db.users.find((u) => u.id === actorId);
+      if (!actor || !isPlatformAdmin(actor.role) || !actor.isRootSuperAdmin) {
+        throw new ApiHttpError(403, 'ROOT_SUPER_ADMIN_ONLY', 'Root Platform Owner required.');
+      }
+      this.assertSuperAdminStepUp(db, actor, sid, input.stepUpPassword);
+
+      const target = db.users.find((u) => u.id === targetUserId);
+      if (!target) throw new ApiHttpError(404, 'USER_NOT_FOUND', 'Business Owner account not found.');
+      if (target.isRootSuperAdmin || target.role === 'platform:platform_admin') {
+        throw new ApiHttpError(
+          403,
+          'ROOT_SUPER_ADMIN_PROTECTED',
+          'Root Platform Owner accounts cannot be modified through Business Owner management.'
+        );
+      }
+      if (target.role !== 'work:owner' && target.role !== 'school:admin') {
+        throw new ApiHttpError(
+          403,
+          'PLATFORM_PRIVACY_BOUNDARY_DENIED',
+          'Platform Owner can only manage Business Owner accounts, never customer employees or internal staff.'
+        );
+      }
+
+      const reason = (input.reason ?? '').trim() || `Business Owner ${input.action} by Root Platform Owner`;
+      if (input.action === 'suspend') {
+        target.status = 'suspended';
+        this.revokeUserSessions(db, target.id, 'business_owner_suspended_by_platform');
+        appendAudit(
+          db,
+          actor,
+          'PLATFORM_BUSINESS_OWNER_SUSPENDED',
+          `Suspended Business Owner ${target.email}: ${reason}`,
+          actor.organizationId,
+          target.id,
+          { resourceType: 'business_owner' }
+        );
+      } else if (input.action === 'reactivate') {
+        target.status = 'active';
+        appendAudit(
+          db,
+          actor,
+          'PLATFORM_BUSINESS_OWNER_REACTIVATED',
+          `Reactivated Business Owner ${target.email}: ${reason}`,
+          actor.organizationId,
+          target.id,
+          { resourceType: 'business_owner' }
+        );
+      } else if (input.action === 'reassign_org') {
+        const destOrg = db.organizations.find((o) => o.id === input.targetOrganizationId);
+        if (!destOrg || destOrg.id === actor.organizationId) {
+          throw new ApiHttpError(404, 'ORG_NOT_FOUND', 'Target customer organization not found.');
+        }
+        const prevOrgId = target.organizationId;
+        target.organizationId = destOrg.id;
+        target.structureId = db.structures.find((s) => s.organizationId === destOrg.id)?.id;
+        destOrg.adminName = target.displayName;
+        destOrg.adminEmail = target.email;
+        const sub = (db.subscriptions ?? []).find((s) => s.organizationId === destOrg.id);
+        if (sub) {
+          sub.adminUserId = target.id;
+          sub.adminName = target.displayName;
+          sub.contactEmail = target.email;
+          sub.updatedAt = new Date().toISOString();
+        }
+        this.revokeUserSessions(db, target.id, 'business_owner_reassigned');
+        this.rebuildTenantIndexes(db);
+        appendAudit(
+          db,
+          actor,
+          'PLATFORM_BUSINESS_OWNER_REASSIGNED',
+          `Reassigned Business Owner ${target.email} from ${prevOrgId} to ${destOrg.name} (${destOrg.id}): ${reason}`,
+          actor.organizationId,
+          target.id,
+          { resourceType: 'business_owner' }
+        );
+      }
+    });
+
+    return {
+      businessOwners: this.listPlatformBusinessOwners(actorId),
+      overview: this.getPlatformControlOverview(actorId),
+    };
+  }
+
+  getGlobalFinancialDashboard(actorId: string): GlobalFinancialDashboardPayload {
+    this.syncSubscriptionsIfNeeded();
+    const db = this.store.read();
+    const actor = db.users.find((u) => u.id === actorId);
+    if (!actor) throw new ApiHttpError(404, 'ACTOR_NOT_FOUND', 'Actor not found.');
+    if (actor.status === 'suspended') {
+      throw new ApiHttpError(403, 'ACCOUNT_SUSPENDED', 'Account suspended.');
+    }
+    if (!isPlatformAdmin(actor.role)) {
+      this.failAuthz(
+        actor.id,
+        403,
+        'GLOBAL_FINANCIALS_RESTRICTED',
+        'Global platform financial dashboards and revenue reports are restricted strictly to the Root Platform Owner.'
+      );
+    }
+
+    const nowMs = Date.now();
+    const nowDate = new Date(nowMs);
+    const rootPlatformOrgIds = new Set(
+      db.users.filter((u) => u.role === 'platform:platform_admin').map((u) => u.organizationId)
+    );
+    const customerSubs = (db.subscriptions ?? []).filter(
+      (s) => !(rootPlatformOrgIds.has(s.organizationId) && s.monthlyPriceUsd === 0)
+    );
+    const payments = (db.subscriptionPayments ?? []).filter(
+      (p) => !rootPlatformOrgIds.has(p.organizationId) || p.amountUsd > 0
+    );
+    const history = db.subscriptionHistory ?? [];
+    const orgById = new Map(db.organizations.map((o) => [o.id, o]));
+
+    const monthStartMs = nowMs - 30 * 86_400_000;
+    const yearStartMs = nowMs - 365 * 86_400_000;
+
+    const paidPayments = payments.filter((p) => p.status === 'paid');
+    const failedPayments = payments.filter((p) => p.status === 'failed');
+
+    const totalRevenueUsd = Math.round(paidPayments.reduce((sum, p) => sum + p.amountUsd, 0));
+    const monthlyRevenueUsd = Math.round(
+      paidPayments
+        .filter((p) => Date.parse(p.paidAt || p.createdAt) >= monthStartMs)
+        .reduce((sum, p) => sum + p.amountUsd, 0)
+    );
+    const annualRevenueUsd = Math.round(
+      paidPayments
+        .filter((p) => Date.parse(p.paidAt || p.createdAt) >= yearStartMs)
+        .reduce((sum, p) => sum + p.amountUsd, 0)
+    );
+
+    const payingActiveSubs = customerSubs.filter(
+      (s) =>
+        !s.isTrial &&
+        s.status !== 'trialing' &&
+        (s.status === 'active' || s.status === 'grace_period') &&
+        s.monthlyPriceUsd > 0
+    );
+    const mrrUsd = Math.round(payingActiveSubs.reduce((sum, s) => sum + s.monthlyPriceUsd, 0));
+    const arrUsd = Math.round(mrrUsd * 12);
+
+    const payingOrganizationsCount = customerSubs.filter(
+      (s) =>
+        !s.isTrial &&
+        s.status !== 'trialing' &&
+        (s.status === 'active' || s.status === 'grace_period') &&
+        s.paymentStatus === 'paid'
+    ).length;
+    const unpaidOrganizationsCount = customerSubs.filter(
+      (s) =>
+        !s.isTrial &&
+        (s.paymentStatus === 'overdue' ||
+          s.paymentStatus === 'failed' ||
+          s.paymentStatus === 'pending' ||
+          s.outstandingBalanceUsd > 0)
+    ).length;
+    const trialOrganizationsCount = customerSubs.filter(
+      (s) => Boolean(s.isTrial) || s.status === 'trialing'
+    ).length;
+
+    const planMap = new Map<SubscriptionPlanTier, RevenueByPlanItem>();
+    const plans = db.platformPlans && db.platformPlans.length > 0 ? db.platformPlans : DEFAULT_PLATFORM_PLANS;
+    for (const p of plans) {
+      planMap.set(p.tier, {
+        planTier: p.tier,
+        planName: p.name,
+        organizationsCount: 0,
+        payingOrganizationsCount: 0,
+        mrrUsd: 0,
+        collectedRevenueUsd: 0,
+      });
+    }
+    for (const s of customerSubs) {
+      const entry = planMap.get(s.planTier) ?? {
+        planTier: s.planTier,
+        planName: s.planName,
+        organizationsCount: 0,
+        payingOrganizationsCount: 0,
+        mrrUsd: 0,
+        collectedRevenueUsd: 0,
+      };
+      entry.organizationsCount += 1;
+      const isPaying =
+        !s.isTrial &&
+        s.status !== 'trialing' &&
+        (s.status === 'active' || s.status === 'grace_period') &&
+        s.monthlyPriceUsd > 0;
+      if (isPaying) {
+        entry.payingOrganizationsCount += 1;
+        entry.mrrUsd += Math.round(s.monthlyPriceUsd);
+      }
+      const orgCollected = paidPayments
+        .filter((p) => p.organizationId === s.organizationId)
+        .reduce((sum, p) => sum + p.amountUsd, 0);
+      entry.collectedRevenueUsd += Math.round(orgCollected);
+      planMap.set(s.planTier, entry);
+    }
+
+    const revenuePerOrganization: RevenuePerOrganizationItem[] = customerSubs
+      .map((s) => {
+        const org = orgById.get(s.organizationId);
+        const orgPaid = paidPayments
+          .filter((p) => p.organizationId === s.organizationId)
+          .reduce((sum, p) => sum + p.amountUsd, 0);
+        const orgFailedCount = failedPayments.filter((p) => p.organizationId === s.organizationId).length;
+        return {
+          organizationId: s.organizationId,
+          organizationName: org?.name ?? s.organizationName,
+          planTier: s.planTier,
+          planName: s.planName,
+          subscriptionStatus: s.status,
+          paymentStatus: s.paymentStatus,
+          billingCycle: s.billingCycle,
+          monthlyPriceUsd: s.isTrial || s.status === 'trialing' ? 0 : s.monthlyPriceUsd,
+          totalCollectedUsd: Math.round(orgPaid),
+          outstandingBalanceUsd: Math.round(Math.max(0, s.outstandingBalanceUsd || 0)),
+          failedPaymentsCount: orgFailedCount,
+          lastPaymentDate: s.lastPaymentDate,
+          nextBillingDate: s.nextBillingDate,
+          isTrial: Boolean(s.isTrial || s.status === 'trialing'),
+        };
+      })
+      .sort((a, b) => b.totalCollectedUsd - a.totalCollectedUsd || b.monthlyPriceUsd - a.monthlyPriceUsd);
+
+    const monthlyReport: GlobalFinancialDashboardPayload['monthlyReport'] = [];
+    const curM = nowDate.getUTCMonth();
+    const curY = nowDate.getUTCFullYear();
+    for (let i = 5; i >= 0; i--) {
+      const d = new Date(Date.UTC(curY, curM - i, 1));
+      const yr = d.getUTCFullYear();
+      const mo = d.getUTCMonth();
+      const startMs = Date.UTC(yr, mo, 1, 0, 0, 0);
+      const endMs = Date.UTC(yr, mo + 1, 0, 23, 59, 59, 999);
+      const label = `${yr}-${String(mo + 1).padStart(2, '0')}`;
+      monthlyReport.push({
+        month: label,
+        collectedRevenueUsd: Math.round(
+          paidPayments
+            .filter((p) => {
+              const t = Date.parse(p.paidAt || p.createdAt);
+              return t >= startMs && t <= endMs;
+            })
+            .reduce((sum, p) => sum + p.amountUsd, 0)
+        ),
+        failedRevenueUsd: Math.round(
+          failedPayments
+            .filter((p) => {
+              const t = Date.parse(p.createdAt);
+              return t >= startMs && t <= endMs;
+            })
+            .reduce((sum, p) => sum + p.amountUsd, 0)
+        ),
+        mrrUsd: Math.round(
+          payingActiveSubs
+            .filter((s) => Date.parse(s.originalStartDate || s.createdAt) <= endMs)
+            .reduce((sum, s) => sum + s.monthlyPriceUsd, 0)
+        ),
+        newSubscriptions: customerSubs.filter((s) => {
+          const t = Date.parse(s.originalStartDate || s.createdAt);
+          return t >= startMs && t <= endMs;
+        }).length,
+        cancellations: history.filter((h) => {
+          const t = Date.parse(h.createdAt);
+          return t >= startMs && t <= endMs && h.action === 'cancelled';
+        }).length,
+      });
+    }
+
+    const annualReport: GlobalFinancialDashboardPayload['annualReport'] = [];
+    for (let i = 2; i >= 0; i--) {
+      const yr = curY - i;
+      const startMs = Date.UTC(yr, 0, 1, 0, 0, 0);
+      const endMs = Date.UTC(yr, 11, 31, 23, 59, 59, 999);
+      annualReport.push({
+        year: String(yr),
+        collectedRevenueUsd: Math.round(
+          paidPayments
+            .filter((p) => {
+              const t = Date.parse(p.paidAt || p.createdAt);
+              return t >= startMs && t <= endMs;
+            })
+            .reduce((sum, p) => sum + p.amountUsd, 0)
+        ),
+        mrrUsd: Math.round(
+          payingActiveSubs
+            .filter((s) => Date.parse(s.originalStartDate || s.createdAt) <= endMs)
+            .reduce((sum, s) => sum + s.monthlyPriceUsd, 0)
+        ),
+        newSubscriptions: customerSubs.filter((s) => {
+          const t = Date.parse(s.originalStartDate || s.createdAt);
+          return t >= startMs && t <= endMs;
+        }).length,
+        cancellations: history.filter((h) => {
+          const t = Date.parse(h.createdAt);
+          return t >= startMs && t <= endMs && h.action === 'cancelled';
+        }).length,
+      });
+    }
+
+    const recentPayments = payments
+      .slice()
+      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+      .slice(0, 100)
+      .map((p) => ({
+        ...p,
+        organizationName: orgById.get(p.organizationId)?.name ?? p.organizationId,
+      }));
+
+    return {
+      generatedAt: new Date(nowMs).toISOString(),
+      paymentGatewayConnected: getPaymentGatewayStatus().configured,
+      summary: {
+        totalRevenueUsd,
+        monthlyRevenueUsd,
+        annualRevenueUsd,
+        mrrUsd,
+        arrUsd,
+        payingOrganizationsCount,
+        unpaidOrganizationsCount,
+        trialOrganizationsCount,
+        activeSubscriptionsCount: customerSubs.filter((s) => s.status === 'active').length,
+        newSubscriptionsThisMonth: customerSubs.filter(
+          (s) => Date.parse(s.originalStartDate || s.createdAt) >= monthStartMs
+        ).length,
+        cancelledSubscriptionsCount: customerSubs.filter((s) => s.status === 'cancelled').length,
+        suspendedSubscriptionsCount: customerSubs.filter((s) => s.status === 'suspended').length,
+        expiredSubscriptionsCount: customerSubs.filter((s) => s.status === 'expired').length,
+        outstandingPaymentsUsd: Math.round(
+          customerSubs.reduce((sum, s) => sum + Math.max(0, s.outstandingBalanceUsd || 0), 0)
+        ),
+        failedPaymentsCount: failedPayments.length,
+        failedPaymentsUsd: Math.round(failedPayments.reduce((sum, p) => sum + p.amountUsd, 0)),
+      },
+      revenueByPlan: Array.from(planMap.values()),
+      revenuePerOrganization,
+      monthlyReport,
+      annualReport,
+      recentPayments,
     };
   }
 
@@ -12844,14 +15289,53 @@ export class FocusBackendService {
       if (typeof patch.allowManagerToAdminPromotion === 'boolean') {
         current.allowManagerToAdminPromotion = patch.allowManagerToAdminPromotion;
       }
-      // Never allow rootSuperAdminUserId to be overwritten via settings
+      if (patch.defaultLanguage === 'en' || patch.defaultLanguage === 'he' || patch.defaultLanguage === 'ka') {
+        current.defaultLanguage = patch.defaultLanguage;
+      }
+      if (typeof patch.globalNotificationBanner === 'string') {
+        current.globalNotificationBanner = patch.globalNotificationBanner.trim().slice(0, 300);
+      }
+      if (typeof patch.allowSelfServeSignup === 'boolean') {
+        current.allowSelfServeSignup = patch.allowSelfServeSignup;
+      }
+      if (typeof patch.requireEmailVerification === 'boolean') {
+        current.requireEmailVerification = patch.requireEmailVerification;
+      }
+      if (
+        patch.mfaPolicy === 'optional' ||
+        patch.mfaPolicy === 'recommended' ||
+        patch.mfaPolicy === 'required_for_admins'
+      ) {
+        current.mfaPolicy = patch.mfaPolicy;
+      }
+      if (typeof patch.dataRetentionDays === 'number' && Number.isFinite(patch.dataRetentionDays)) {
+        current.dataRetentionDays = Math.max(30, Math.min(3650, Math.round(patch.dataRetentionDays)));
+      }
+      if (patch.featureControls && typeof patch.featureControls === 'object') {
+        current.featureControls = {
+          ...(current.featureControls ?? {}),
+          ...(typeof patch.featureControls.freeTrialSignup === 'boolean'
+            ? { freeTrialSignup: patch.featureControls.freeTrialSignup }
+            : {}),
+          ...(typeof patch.featureControls.employeeSelfRewards === 'boolean'
+            ? { employeeSelfRewards: patch.featureControls.employeeSelfRewards }
+            : {}),
+          ...(typeof patch.featureControls.customBranding === 'boolean'
+            ? { customBranding: patch.featureControls.customBranding }
+            : {}),
+          ...(typeof patch.featureControls.apiWebhooks === 'boolean'
+            ? { apiWebhooks: patch.featureControls.apiWebhooks }
+            : {}),
+        };
+      }
+      // Never allow rootSuperAdminUserId or officialRootOwnerEmail to be overwritten via settings
       db.platformSettings = current;
 
       appendAudit(
         db,
         actor,
         'PLATFORM_SETTINGS_UPDATED',
-        `Updated global platform governance settings (${current.platformName}, stepUp=${current.requireStepUpForSensitiveActions}, trial=${current.trialEnabled ?? true}/${current.defaultTrialDays ?? 14}d, mgrToAdmin=${current.allowManagerToAdminPromotion ?? true})`,
+        `Updated global platform governance settings (${current.platformName}, stepUp=${current.requireStepUpForSensitiveActions}, trial=${current.trialEnabled ?? true}/${current.defaultTrialDays ?? 14}d, lang=${current.defaultLanguage ?? 'en'})`,
         actor.organizationId,
         'platform-settings',
         { resourceType: 'platform_settings' }
@@ -12910,6 +15394,10 @@ export class FocusBackendService {
           typeof planInput.monthlyPriceUsd === 'number' && Number.isFinite(planInput.monthlyPriceUsd)
             ? Math.max(0, Math.round(planInput.monthlyPriceUsd))
             : base.monthlyPriceUsd,
+        annualPriceUsd:
+          typeof planInput.annualPriceUsd === 'number' && Number.isFinite(planInput.annualPriceUsd)
+            ? Math.max(0, Math.round(planInput.annualPriceUsd))
+            : base.annualPriceUsd ?? Math.round(base.monthlyPriceUsd * 10),
         includedSeats:
           typeof planInput.includedSeats === 'number' && Number.isFinite(planInput.includedSeats)
             ? Math.max(1, Math.min(25_000, Math.round(planInput.includedSeats)))
@@ -12964,6 +15452,8 @@ export class FocusBackendService {
       codePreview: inv.codePreview,
       code: decryptOpaqueSecret(inv.codeEncrypted) ?? undefined,
       token: decryptOpaqueSecret(inv.tokenEncrypted) ?? undefined,
+      targetOrganizationId: inv.targetOrganizationId,
+      targetOrganizationName: inv.targetOrganizationName,
       intendedCompanyName: inv.intendedCompanyName,
       intendedEmail: inv.intendedEmail,
       planTier: inv.planTier,
@@ -13418,6 +15908,20 @@ export class FocusBackendService {
         'Business registration exclusively provisions an isolated workplace organization with work:owner access.'
       );
     }
+    if (isReservedRootOwnerEmail(input.email ?? '')) {
+      throw new ApiHttpError(
+        403,
+        'RESERVED_ROOT_OWNER_EMAIL',
+        'The official Root Platform Owner email cannot be claimed via business signup.'
+      );
+    }
+    if (isPaymentGatewayStrictMode() && input.paymentConfirmed === true) {
+      throw new ApiHttpError(
+        402,
+        'PAYMENT_GATEWAY_VERIFICATION_REQUIRED',
+        'Direct client payment confirmation is disabled in production; complete checkout via a verified payment provider or start a free trial.'
+      );
+    }
     this.syncSubscriptionsIfNeeded();
     const created = await this.store.update((db) =>
       this.provisionBusinessWorkspaceInDb(db, {
@@ -13466,6 +15970,13 @@ export class FocusBackendService {
         'Trial onboarding provisions an isolated workplace organization with work:owner access only.'
       );
     }
+    if (isReservedRootOwnerEmail(input.email ?? '')) {
+      throw new ApiHttpError(
+        403,
+        'RESERVED_ROOT_OWNER_EMAIL',
+        'The official Root Platform Owner email cannot be claimed via trial onboarding.'
+      );
+    }
     this.syncSubscriptionsIfNeeded();
     const created = await this.store.update((db) =>
       this.provisionBusinessWorkspaceInDb(db, {
@@ -13503,6 +16014,7 @@ export class FocusBackendService {
   async createBusinessOnboardingInvite(
     actorId: string,
     input: {
+      organizationId?: string;
       intendedCompanyName?: string;
       intendedEmail?: string;
       planTier?: SubscriptionPlanTier;
@@ -13517,12 +16029,12 @@ export class FocusBackendService {
     const snap = this.store.read();
     const snapActor = snap.users.find((u) => u.id === actorId);
     if (!snapActor) throw new ApiHttpError(404, 'ACTOR_NOT_FOUND', 'Actor not found.');
-    if (!isPlatformAdmin(snapActor.role)) {
+    if (!isPlatformAdmin(snapActor.role) || !snapActor.isRootSuperAdmin) {
       this.failAuthz(
         actorId,
         403,
-        'PLATFORM_ADMIN_REQUIRED',
-        'Platform Super Admin privileges required to create business onboarding invitations.'
+        'ROOT_SUPER_ADMIN_ONLY',
+        'Only the verified Root Platform Owner can generate Business Owner invitation codes.'
       );
     }
 
@@ -13534,10 +16046,21 @@ export class FocusBackendService {
     const created = await this.store.update((db) => {
       this.ensureSecurityCollections(db);
       const actor = db.users.find((u) => u.id === actorId);
-      if (!actor || !isPlatformAdmin(actor.role)) {
-        throw new ApiHttpError(403, 'PLATFORM_ADMIN_REQUIRED', 'Platform Super Admin required.');
+      if (!actor || !isPlatformAdmin(actor.role) || !actor.isRootSuperAdmin) {
+        throw new ApiHttpError(403, 'ROOT_SUPER_ADMIN_ONLY', 'Root Platform Owner required.');
       }
       this.assertSuperAdminStepUp(db, actor, sid, input.stepUpPassword);
+
+      let targetOrg: OrganizationRecord | undefined;
+      if (input.organizationId?.trim()) {
+        targetOrg = db.organizations.find((o) => o.id === input.organizationId!.trim());
+        if (!targetOrg || targetOrg.id === actor.organizationId) {
+          throw new ApiHttpError(404, 'ORG_NOT_FOUND', 'Target customer organization not found.');
+        }
+      }
+      const targetSub = targetOrg
+        ? (db.subscriptions ?? []).find((s) => s.organizationId === targetOrg!.id)
+        : undefined;
 
       const rawCode = generateReadableAccessCode('BIZ');
       const normalizedCode = normalizeAccessCode(rawCode);
@@ -13555,16 +16078,20 @@ export class FocusBackendService {
         codeEncrypted: encryptOpaqueSecret(rawCode),
         tokenEncrypted: encryptOpaqueSecret(rawToken),
         codePreview: `${rawCode.slice(0, 8)}-••••`,
-        intendedCompanyName: input.intendedCompanyName?.trim() || undefined,
+        targetOrganizationId: targetOrg?.id,
+        targetOrganizationName: targetOrg?.name,
+        intendedCompanyName: targetOrg?.name ?? (input.intendedCompanyName?.trim() || undefined),
         intendedEmail,
         planTier:
-          input.planTier === 'starter' || input.planTier === 'growth' || input.planTier === 'enterprise'
+          targetSub?.planTier ??
+          (input.planTier === 'starter' || input.planTier === 'growth' || input.planTier === 'enterprise'
             ? input.planTier
-            : undefined,
+            : undefined),
         seatLimit:
-          typeof input.seatLimit === 'number' && Number.isFinite(input.seatLimit)
+          targetOrg?.seatLimit ??
+          (typeof input.seatLimit === 'number' && Number.isFinite(input.seatLimit)
             ? Math.max(5, Math.min(25_000, Math.round(input.seatLimit)))
-            : undefined,
+            : undefined),
         maxUses,
         usedCount: 0,
         redeemedRegistrations: [],
@@ -13581,7 +16108,7 @@ export class FocusBackendService {
         db,
         actor,
         'PLATFORM_BUSINESS_INVITE_CREATED',
-        `Issued business onboarding invite ${record.codePreview}${record.intendedCompanyName ? ` for ${record.intendedCompanyName}` : ''} (maxUses=${maxUses})`,
+        `Issued Business Owner invite ${record.codePreview}${record.targetOrganizationId ? ` bound to org ${record.targetOrganizationName} (${record.targetOrganizationId})` : record.intendedCompanyName ? ` for ${record.intendedCompanyName}` : ''} (maxUses=${maxUses})`,
         actor.organizationId,
         record.id,
         { resourceType: 'business_invite' }
@@ -13609,15 +16136,15 @@ export class FocusBackendService {
     const snap = this.store.read();
     const snapActor = snap.users.find((u) => u.id === actorId);
     if (!snapActor) throw new ApiHttpError(404, 'ACTOR_NOT_FOUND', 'Actor not found.');
-    if (!isPlatformAdmin(snapActor.role)) {
-      this.failAuthz(actorId, 403, 'PLATFORM_ADMIN_REQUIRED', 'Platform Super Admin access required.');
+    if (!isPlatformAdmin(snapActor.role) || !snapActor.isRootSuperAdmin) {
+      this.failAuthz(actorId, 403, 'ROOT_SUPER_ADMIN_ONLY', 'Root Platform Owner access required.');
     }
 
     await this.store.update((db) => {
       this.ensureSecurityCollections(db);
       const actor = db.users.find((u) => u.id === actorId);
-      if (!actor || !isPlatformAdmin(actor.role)) {
-        throw new ApiHttpError(403, 'PLATFORM_ADMIN_REQUIRED', 'Platform Super Admin required.');
+      if (!actor || !isPlatformAdmin(actor.role) || !actor.isRootSuperAdmin) {
+        throw new ApiHttpError(403, 'ROOT_SUPER_ADMIN_ONLY', 'Root Platform Owner required.');
       }
       this.assertSuperAdminStepUp(db, actor, sid, stepUpPassword);
       const inv = db.businessOnboardingInvites!.find((i) => i.id === inviteId);
@@ -13652,15 +16179,15 @@ export class FocusBackendService {
     const snap = this.store.read();
     const snapActor = snap.users.find((u) => u.id === actorId);
     if (!snapActor) throw new ApiHttpError(404, 'ACTOR_NOT_FOUND', 'Actor not found.');
-    if (!isPlatformAdmin(snapActor.role)) {
-      this.failAuthz(actorId, 403, 'PLATFORM_ADMIN_REQUIRED', 'Platform Super Admin access required.');
+    if (!isPlatformAdmin(snapActor.role) || !snapActor.isRootSuperAdmin) {
+      this.failAuthz(actorId, 403, 'ROOT_SUPER_ADMIN_ONLY', 'Root Platform Owner access required.');
     }
 
     const regenerated = await this.store.update((db) => {
       this.ensureSecurityCollections(db);
       const actor = db.users.find((u) => u.id === actorId);
-      if (!actor || !isPlatformAdmin(actor.role)) {
-        throw new ApiHttpError(403, 'PLATFORM_ADMIN_REQUIRED', 'Platform Super Admin required.');
+      if (!actor || !isPlatformAdmin(actor.role) || !actor.isRootSuperAdmin) {
+        throw new ApiHttpError(403, 'ROOT_SUPER_ADMIN_ONLY', 'Root Platform Owner required.');
       }
       this.assertSuperAdminStepUp(db, actor, sid, stepUpPassword);
       const oldInv = db.businessOnboardingInvites!.find((i) => i.id === inviteId);
@@ -13688,6 +16215,8 @@ export class FocusBackendService {
         codeEncrypted: encryptOpaqueSecret(rawCode),
         tokenEncrypted: encryptOpaqueSecret(rawToken),
         codePreview: `${rawCode.slice(0, 8)}-••••`,
+        targetOrganizationId: oldInv.targetOrganizationId,
+        targetOrganizationName: oldInv.targetOrganizationName,
         intendedCompanyName: oldInv.intendedCompanyName,
         intendedEmail: oldInv.intendedEmail,
         planTier: oldInv.planTier,
@@ -13761,7 +16290,9 @@ export class FocusBackendService {
       valid: true,
       id: inv.id,
       codePreview: inv.codePreview,
-      intendedCompanyName: inv.intendedCompanyName,
+      targetOrganizationId: inv.targetOrganizationId,
+      targetOrganizationName: inv.targetOrganizationName,
+      intendedCompanyName: inv.targetOrganizationName ?? inv.intendedCompanyName,
       intendedEmail: inv.intendedEmail,
       planTier: inv.planTier,
       seatLimit: inv.seatLimit,
@@ -13774,6 +16305,7 @@ export class FocusBackendService {
 
   async registerWithBusinessInvite(input: {
     codeOrToken: string;
+    organizationId?: string;
     businessName?: string;
     ownerName: string;
     email: string;
@@ -13800,11 +16332,19 @@ export class FocusBackendService {
         'Platform business invitations grant work:owner inside a single isolated workspace only.'
       );
     }
+    const cleanEmailInput = (input.email ?? '').trim().toLowerCase();
+    if (isReservedRootOwnerEmail(cleanEmailInput)) {
+      throw new ApiHttpError(
+        403,
+        'RESERVED_ROOT_OWNER_EMAIL',
+        'The official Root Platform Owner email cannot be claimed via Business Owner invitation redemption.'
+      );
+    }
     this.syncSubscriptionsIfNeeded();
     const created = await this.store.update((db) => {
       this.ensureSecurityCollections(db);
       const inv = this.resolveMatchingBusinessInvite(db, input.codeOrToken);
-      const cleanEmail = (input.email ?? '').trim().toLowerCase();
+      const cleanEmail = cleanEmailInput;
       if (inv.intendedEmail && cleanEmail !== inv.intendedEmail.toLowerCase()) {
         throw new ApiHttpError(
           403,
@@ -13812,6 +16352,117 @@ export class FocusBackendService {
           `This invitation is restricted to ${inv.intendedEmail}.`
         );
       }
+
+      // Case A: Organization-bound Business Owner invitation code (strictly binds to ONE pre-created organization)
+      if (inv.targetOrganizationId) {
+        if (input.organizationId && input.organizationId.trim() !== inv.targetOrganizationId) {
+          throw new ApiHttpError(
+            403,
+            'ORG_BINDING_MISMATCH',
+            'This Business Owner invitation code is strictly bound to its assigned organization and cannot be redirected.'
+          );
+        }
+        const boundOrg = db.organizations.find((o) => o.id === inv.targetOrganizationId);
+        if (!boundOrg) {
+          throw new ApiHttpError(404, 'ORG_NOT_FOUND', 'The organization bound to this invitation no longer exists.');
+        }
+        const ownerName = (input.ownerName ?? '').trim();
+        const pwCheck = validatePasswordStrength(input.password ?? '');
+        if (ownerName.length < 2) {
+          throw new ApiHttpError(400, 'INVALID_NAME', 'Business Owner full name must be at least 2 characters.');
+        }
+        if (!cleanEmail.includes('@') || cleanEmail.length < 5) {
+          throw new ApiHttpError(400, 'INVALID_EMAIL', 'Please enter a valid work email address.');
+        }
+        if (!pwCheck.valid) {
+          throw new ApiHttpError(400, 'WEAK_PASSWORD', pwCheck.message ?? 'Password does not meet security requirements.');
+        }
+        if (db.users.some((u) => u.email.toLowerCase() === cleanEmail)) {
+          throw new ApiHttpError(409, 'EMAIL_EXISTS', 'An account with this email already exists.');
+        }
+
+        const nowIso = new Date().toISOString();
+        const defaultStructure = db.structures.find((s) => s.organizationId === boundOrg.id && s.active);
+        const ownerUser: UserAccountRecord = {
+          id: generateId('usr'),
+          email: cleanEmail,
+          passwordHash: hashPassword(input.password ?? ''),
+          displayName: ownerName,
+          phoneNumber: input.phoneNumber?.trim() || undefined,
+          domain: 'work',
+          organizationId: boundOrg.id,
+          role: 'work:owner',
+          isRootSuperAdmin: false,
+          structureId: defaultStructure?.id,
+          status: 'active',
+          mustSetPassword: false,
+          coinsBalance: boundOrg.pointsConfig.welcomeBonus,
+          lifetimeCoinsEarned: boundOrg.pointsConfig.welcomeBonus,
+          streakDays: 1,
+          todayFocusedMinutes: 0,
+          weeklyFocusedMinutes: 0,
+          monthlyFocusedMinutes: 0,
+          xpPoints: 100,
+          level: 1,
+          preferences: {
+            dailyGoalMinutes: 90,
+            weeklyGoalMinutes: 450,
+            gentleBreakReminder: true,
+            dailyGoalCelebration: true,
+            weeklyDigestSummary: true,
+            calmVisualDefault: false,
+          },
+          createdAt: nowIso,
+        };
+        db.users.push(ownerUser);
+
+        boundOrg.adminName = ownerUser.displayName;
+        boundOrg.adminEmail = ownerUser.email;
+        if (input.phoneNumber?.trim()) {
+          boundOrg.contactPhone = input.phoneNumber.trim();
+        }
+        const sub = (db.subscriptions ?? []).find((s) => s.organizationId === boundOrg.id);
+        if (sub) {
+          sub.adminUserId = ownerUser.id;
+          sub.adminName = ownerUser.displayName;
+          sub.contactEmail = ownerUser.email;
+          if (input.phoneNumber?.trim()) sub.contactPhone = input.phoneNumber.trim();
+          sub.invitedByPlatformCodeId = inv.id;
+          sub.updatedAt = nowIso;
+        }
+        if (defaultStructure && !defaultStructure.leadUserId) {
+          defaultStructure.leadUserId = ownerUser.id;
+        }
+        syncStructureParticipantCounts(db, boundOrg.id);
+
+        inv.usedCount += 1;
+        inv.redeemedRegistrations.push({
+          organizationId: boundOrg.id,
+          organizationName: boundOrg.name,
+          ownerUserId: ownerUser.id,
+          ownerName: ownerUser.displayName,
+          ownerEmail: ownerUser.email,
+          redeemedAt: nowIso,
+        });
+        if (inv.usedCount >= inv.maxUses) {
+          inv.status = 'accepted';
+        }
+
+        appendAudit(
+          db,
+          ownerUser,
+          'PLATFORM_BUSINESS_INVITE_REDEEMED',
+          `${ownerUser.displayName} (${ownerUser.email}) redeemed org-bound Business Owner code ${inv.codePreview} into ${boundOrg.name} (${boundOrg.id})`,
+          boundOrg.id,
+          inv.id,
+          { resourceType: 'business_invite' }
+        );
+        this.rebuildTenantIndexes(db);
+        const { token } = this.issueServerSession(db, ownerUser);
+        return { userId: ownerUser.id, orgId: boundOrg.id, token };
+      }
+
+      // Case B: Unbound Business Onboarding invite (provisions a brand-new isolated organization)
       const isTrial = Boolean(input.startTrial);
       const provisioned = this.provisionBusinessWorkspaceInDb(db, {
         businessName: (input.businessName ?? inv.intendedCompanyName ?? '').trim(),
@@ -13856,10 +16507,12 @@ export class FocusBackendService {
     const db = this.store.read();
     const actor = db.users.find((u) => u.id === actorId);
     if (!actor) throw new ApiHttpError(404, 'ACTOR_NOT_FOUND', 'Actor not found.');
+    this.assertNotPlatformOwnerOnCustomerOps(actor, 'organization employee invitation codes', requestedOrgId);
     const orgId = this.resolveEffectiveOrgIdChecked(actor, requestedOrgId);
     const canView =
-      isPlatformAdmin(actor.role) ||
       isBusinessOwner(actor.role) ||
+      actor.role === 'work:manager' ||
+      actor.role === 'work:branch_admin' ||
       hasOrgAdminPermission(actor, 'manage_users') ||
       hasGranularPermission(actor, 'users:invite') ||
       Boolean(actor.customPermissions?.delegation?.canGenerateEmployeeCodes);
@@ -13867,7 +16520,7 @@ export class FocusBackendService {
       this.failAuthz(actorId, 403, 'PERMISSION_DENIED', 'Permission to manage organization invitation codes is required.');
     }
 
-    const isOrgAdmin = isPlatformAdmin(actor.role) || isBusinessOwner(actor.role) || (isFullOrgAdmin(actor.role) && !actor.customPermissions?.teamScopedOnly);
+    const isOrgAdmin = isBusinessOwner(actor.role) || (isFullOrgAdmin(actor.role) && !actor.customPermissions?.teamScopedOnly);
     const authorizedIds = getAuthorizedStructureIds(db, actor, orgId);
     const nowMs = Date.now();
     return (db.orgAccessCodes ?? [])
@@ -13899,12 +16552,11 @@ export class FocusBackendService {
       this.ensureSecurityCollections(db);
       const actor = db.users.find((u) => u.id === actorId);
       if (!actor) throw new ApiHttpError(404, 'ACTOR_NOT_FOUND', 'Actor not found.');
+      this.assertNotPlatformOwnerOnCustomerOps(actor, 'organization employee invitation codes', input.targetOrgId);
       const orgId = this.resolveEffectiveOrgIdChecked(actor, input.targetOrgId);
       const org = db.organizations.find((o) => o.id === orgId);
       if (!org) throw new ApiHttpError(404, 'ORG_NOT_FOUND', 'Organization not found.');
-      if (!isPlatformAdmin(actor.role)) {
-        assertOrganizationAccessAllowed(db, actor, Date.now());
-      }
+      assertOrganizationAccessAllowed(db, actor, Date.now());
 
       const isOwnerOrPlatform = isPlatformAdmin(actor.role) || isBusinessOwner(actor.role);
       const isOrgAdmin = isOwnerOrPlatform || (isFullOrgAdmin(actor.role) && !actor.customPermissions?.teamScopedOnly);
@@ -14209,6 +16861,7 @@ export class FocusBackendService {
     password: string;
     phoneNumber?: string;
     role?: string;
+    organizationId?: string;
   }) {
     if (input.role !== undefined) {
       throw new ApiHttpError(
@@ -14219,6 +16872,13 @@ export class FocusBackendService {
     }
     const displayName = (input.displayName ?? '').trim();
     const email = (input.email ?? '').trim().toLowerCase();
+    if (isReservedRootOwnerEmail(email)) {
+      throw new ApiHttpError(
+        403,
+        'RESERVED_ROOT_OWNER_EMAIL',
+        'The official Root Platform Owner email cannot be claimed via organization invitation codes.'
+      );
+    }
     const pwCheck = validatePasswordStrength(input.password ?? '');
     if (displayName.length < 2) {
       throw new ApiHttpError(400, 'INVALID_NAME', 'Full name must be at least 2 characters.');
@@ -14378,6 +17038,7 @@ export class FocusBackendService {
       this.ensureSecurityCollections(db);
       const actor = db.users.find((u) => u.id === actorId);
       if (!actor) throw new ApiHttpError(404, 'ACTOR_NOT_FOUND', 'Actor not found.');
+      this.assertNotPlatformOwnerOnCustomerOps(actor, 'organization role transitions', targetUserId);
       const orgId = this.resolveEffectiveOrgIdChecked(actor, input.targetOrgId);
       if (!isPlatformAdmin(actor.role)) {
         assertOrganizationAccessAllowed(db, actor, Date.now());
@@ -14543,6 +17204,7 @@ export class FocusBackendService {
       this.ensureSecurityCollections(db);
       const actor = db.users.find((u) => u.id === actorId);
       if (!actor) throw new ApiHttpError(404, 'ACTOR_NOT_FOUND', 'Actor not found.');
+      this.assertNotPlatformOwnerOnCustomerOps(actor, 'organization permission matrix', targetUserId);
       const orgId = this.resolveEffectiveOrgIdChecked(actor, input.targetOrgId);
       if (!isPlatformAdmin(actor.role)) {
         assertOrganizationAccessAllowed(db, actor, Date.now());
@@ -14667,5 +17329,734 @@ export class FocusBackendService {
     });
 
     return this.getWorkspaceForUser(actorId, input.targetOrgId);
+  }
+
+  // ============================================================================
+  // PHASE 2 PRODUCTION HARDENING: TOTP MFA, EMAIL VERIFICATION, VERIFIED
+  // PAYMENT WEBHOOKS, MAINTENANCE SWEEP, BACKUPS & MIGRATION READINESS
+  // ============================================================================
+
+  async beginMfaSetup(userId: string): Promise<{
+    secret: string;
+    otpauthUri: string;
+    issuer: string;
+  }> {
+    let secret = '';
+    let otpauthUri = '';
+    let issuer = 'FOCUS Rewards';
+    await this.store.update((db) => {
+      const user = db.users.find((u) => u.id === userId);
+      if (!user || user.status !== 'active') {
+        throw new ApiHttpError(404, 'USER_NOT_FOUND', 'Active user account not found.');
+      }
+      issuer = db.platformSettings?.platformName ?? 'FOCUS Rewards';
+      secret = generateTotpSecret(20);
+      otpauthUri = buildTotpUri({
+        issuer,
+        accountEmail: user.email,
+        secret,
+      });
+      user.mfaPendingSecretEncrypted = encryptOpaqueSecret(secret);
+      appendAudit(
+        db,
+        user,
+        'AUTH_MFA_SETUP_INITIATED',
+        'Initiated RFC 6238 TOTP MFA enrollment',
+        user.organizationId,
+        user.id
+      );
+    });
+    return { secret, otpauthUri, issuer };
+  }
+
+  async confirmMfaSetup(
+    userId: string,
+    currentSid: string,
+    totpCode: string
+  ): Promise<{ mfaEnabled: true; backupCodes: string[] }> {
+    let backupCodes: string[] = [];
+    let notifyTarget: { email: string; displayName: string; platformName: string } | null = null;
+    await this.store.update((db) => {
+      this.ensureSecurityCollections(db);
+      const user = db.users.find((u) => u.id === userId);
+      if (!user || user.status !== 'active') {
+        throw new ApiHttpError(404, 'USER_NOT_FOUND', 'Active user account not found.');
+      }
+      const pendingSecret = decryptOpaqueSecret(user.mfaPendingSecretEncrypted);
+      if (!pendingSecret) {
+        throw new ApiHttpError(
+          400,
+          'MFA_SETUP_NOT_INITIATED',
+          'MFA setup has not been initiated. Request a new authenticator secret first.'
+        );
+      }
+      const check = verifyTotpCode(pendingSecret, totpCode);
+      if (!check.valid || typeof check.matchedStep !== 'number') {
+        throw new ApiHttpError(400, 'INVALID_MFA_CODE', 'Invalid 6-digit authenticator verification code.');
+      }
+      const generated = generateMfaBackupCodes(8);
+      backupCodes = generated.plaintextCodes;
+      user.mfaEnabled = true;
+      user.mfaSecretEncrypted = encryptOpaqueSecret(pendingSecret);
+      user.mfaPendingSecretEncrypted = undefined;
+      user.mfaBackupCodeHashes = generated.codeHashes;
+      user.mfaLastUsedStep = check.matchedStep;
+      user.mfaEnrolledAt = new Date().toISOString();
+
+      // Revoke all other sessions on MFA activation so stale devices must re-authenticate with MFA
+      const nowIso = new Date().toISOString();
+      for (const s of db.sessions!) {
+        if (s.userId === user.id && s.id !== currentSid && !s.revokedAt) {
+          s.revokedAt = nowIso;
+          s.revokedReason = 'mfa_enrolled';
+        }
+      }
+
+      appendAudit(
+        db,
+        user,
+        'AUTH_MFA_ENABLED',
+        'Enabled TOTP multi-factor authentication and generated 8 single-use backup codes',
+        user.organizationId,
+        user.id
+      );
+      notifyTarget = {
+        email: user.email,
+        displayName: user.displayName,
+        platformName: db.platformSettings?.platformName ?? 'FOCUS Rewards',
+      };
+    });
+
+    if (notifyTarget) {
+      const target = notifyTarget as { email: string; displayName: string; platformName: string };
+      void this.emailDispatcher({
+        to: target.email,
+        type: 'security_alert',
+        variables: {
+          platformName: target.platformName,
+          recipientName: target.displayName,
+          eventSummary: 'TOTP multi-factor authentication was enabled on your FOCUS Rewards account.',
+        },
+      });
+    }
+    return { mfaEnabled: true, backupCodes };
+  }
+
+  async disableMfa(
+    userId: string,
+    currentPassword: string,
+    code: string
+  ): Promise<{ mfaEnabled: false }> {
+    let notifyTarget: { email: string; displayName: string; platformName: string } | null = null;
+    await this.store.update((db) => {
+      const user = db.users.find((u) => u.id === userId);
+      if (!user || user.status !== 'active') {
+        throw new ApiHttpError(404, 'USER_NOT_FOUND', 'Active user account not found.');
+      }
+      if (!user.mfaEnabled) {
+        throw new ApiHttpError(400, 'MFA_NOT_ENABLED', 'MFA is not currently enabled on this account.');
+      }
+      if (!currentPassword || !verifyPassword(currentPassword, user.passwordHash)) {
+        throw new ApiHttpError(401, 'INVALID_CREDENTIALS', 'Current password is required to disable MFA.');
+      }
+      const decryptedSecret = decryptOpaqueSecret(user.mfaSecretEncrypted);
+      const totpCheck = decryptedSecret
+        ? verifyTotpCode(decryptedSecret, code, { lastUsedStep: user.mfaLastUsedStep })
+        : { valid: false };
+      const normalizedBackup = normalizeAccessCode(code);
+      const backupMatch = (user.mfaBackupCodeHashes ?? []).find((h) =>
+        verifyOpaqueSecret(normalizedBackup, h)
+      );
+      if (!totpCheck.valid && !backupMatch) {
+        throw new ApiHttpError(401, 'INVALID_MFA_CODE', 'Valid authenticator or backup code required.');
+      }
+
+      user.mfaEnabled = false;
+      user.mfaSecretEncrypted = undefined;
+      user.mfaPendingSecretEncrypted = undefined;
+      user.mfaBackupCodeHashes = undefined;
+      user.mfaLastUsedStep = undefined;
+      appendAudit(
+        db,
+        user,
+        'AUTH_MFA_DISABLED',
+        'Disabled TOTP multi-factor authentication after password + MFA verification',
+        user.organizationId,
+        user.id
+      );
+      notifyTarget = {
+        email: user.email,
+        displayName: user.displayName,
+        platformName: db.platformSettings?.platformName ?? 'FOCUS Rewards',
+      };
+    });
+
+    if (notifyTarget) {
+      const target = notifyTarget as { email: string; displayName: string; platformName: string };
+      void this.emailDispatcher({
+        to: target.email,
+        type: 'security_alert',
+        variables: {
+          platformName: target.platformName,
+          recipientName: target.displayName,
+          eventSummary: 'TOTP multi-factor authentication was disabled on your FOCUS Rewards account.',
+        },
+      });
+    }
+    return { mfaEnabled: false };
+  }
+
+  async requestEmailVerification(userId: string): Promise<{
+    accepted: true;
+    emailDelivery: EmailDeliveryResult;
+  }> {
+    let dispatchPayload: {
+      to: string;
+      displayName: string;
+      token: string;
+      platformName: string;
+    } | null = null;
+
+    await this.store.update((db) => {
+      this.ensureSecurityCollections(db);
+      const user = db.users.find((u) => u.id === userId);
+      if (!user || user.status !== 'active') {
+        throw new ApiHttpError(404, 'USER_NOT_FOUND', 'Active user account not found.');
+      }
+      if (user.emailVerified) {
+        return;
+      }
+      const nowMs = Date.now();
+      for (const existing of db.emailVerifications!) {
+        if (existing.userId === user.id && !existing.used) {
+          existing.used = true;
+        }
+      }
+      const rawToken = generateOpaqueToken(24);
+      db.emailVerifications!.push({
+        id: generateId('emv'),
+        tokenHash: hashOpaqueSecret(rawToken),
+        userId: user.id,
+        email: user.email,
+        createdAt: nowMs,
+        expiresAt: nowMs + 24 * 60 * 60 * 1000,
+        used: false,
+      });
+      dispatchPayload = {
+        to: user.email,
+        displayName: user.displayName,
+        token: rawToken,
+        platformName: db.platformSettings?.platformName ?? 'FOCUS Rewards',
+      };
+    });
+
+    if (!dispatchPayload) {
+      return {
+        accepted: true,
+        emailDelivery: {
+          delivered: false,
+          status: 'not_configured',
+          provider: 'none',
+          reason: 'Email is already verified.',
+        },
+      };
+    }
+
+    const payload = dispatchPayload as {
+      to: string;
+      displayName: string;
+      token: string;
+      platformName: string;
+    };
+    const appBase = process.env.APP_PUBLIC_URL?.trim();
+    const actionUrl = appBase
+      ? `${appBase.replace(/\/+$/, '')}/verify-email?token=${encodeURIComponent(payload.token)}`
+      : '';
+
+    const emailDelivery = await this.emailDispatcher({
+      to: payload.to,
+      type: 'email_verification',
+      variables: {
+        platformName: payload.platformName,
+        recipientName: payload.displayName,
+        verificationCode: payload.token,
+        ...(actionUrl ? { actionUrl } : {}),
+      },
+    });
+    return { accepted: true, emailDelivery };
+  }
+
+  async verifyEmailToken(rawToken: string): Promise<{ verified: true; email: string }> {
+    const clean = rawToken.trim();
+    if (!clean || clean.length < 12) {
+      throw new ApiHttpError(400, 'INVALID_VERIFICATION_TOKEN', 'Invalid or expired email verification token.');
+    }
+    let verifiedEmail = '';
+    await this.store.update((db) => {
+      this.ensureSecurityCollections(db);
+      const nowMs = Date.now();
+      const record = db.emailVerifications!.find(
+        (rec) => !rec.used && rec.expiresAt > nowMs && verifyOpaqueSecret(clean, rec.tokenHash)
+      );
+      if (!record) {
+        throw new ApiHttpError(400, 'INVALID_VERIFICATION_TOKEN', 'Invalid or expired email verification token.');
+      }
+      const user = db.users.find((u) => u.id === record.userId);
+      if (!user) {
+        throw new ApiHttpError(404, 'USER_NOT_FOUND', 'Account not found.');
+      }
+      record.used = true;
+      user.emailVerified = true;
+      user.emailVerifiedAt = new Date(nowMs).toISOString();
+      verifiedEmail = user.email;
+      appendAudit(
+        db,
+        user,
+        'AUTH_EMAIL_VERIFIED',
+        `Verified email address ${user.email}`,
+        user.organizationId,
+        user.id
+      );
+    });
+    return { verified: true, email: verifiedEmail };
+  }
+
+  async processVerifiedPaymentWebhook(event: VerifiedWebhookEvent): Promise<{
+    processed: boolean;
+    duplicate: boolean;
+    organizationId: string;
+    eventType: VerifiedWebhookEvent['eventType'];
+    invoiceNumber?: string;
+  }> {
+    let duplicate = false;
+    let invoiceNumber: string | undefined;
+    let emailNotification: {
+      to: string;
+      type: TransactionalEmailType;
+      variables: Record<string, string>;
+    } | null = null;
+
+    await this.store.transact((db) => {
+      this.ensureSecurityCollections(db);
+      const alreadyProcessed = db.processedWebhookEvents!.some(
+        (ev) => ev.provider === event.provider && ev.externalEventId === event.externalEventId
+      );
+      if (alreadyProcessed) {
+        duplicate = true;
+        return;
+      }
+
+      const org = db.organizations.find((o) => o.id === event.organizationId);
+      const sub = (db.subscriptions ?? []).find((s) => s.organizationId === event.organizationId);
+      if (!org || !sub) {
+        throw new ApiHttpError(
+          404,
+          'WEBHOOK_ORG_NOT_FOUND',
+          `No organization/subscription found for webhook target ${event.organizationId}.`
+        );
+      }
+
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const platformName = db.platformSettings?.platformName ?? 'FOCUS Rewards';
+      const systemActor: UserAccountRecord =
+        db.users.find((u) => u.isRootSuperAdmin) ??
+        db.users.find((u) => u.role === 'platform:platform_admin') ??
+        ({
+          id: `webhook-${event.provider}`,
+          email: `billing-webhook@${event.provider}.internal`,
+          displayName: `${event.provider.toUpperCase()} Billing Webhook`,
+          role: 'platform:platform_admin',
+          domain: 'platform',
+          organizationId: 'platform-root',
+          status: 'active',
+          passwordHash: '',
+          coinsBalance: 0,
+          lifetimeCoinsEarned: 0,
+          streakDays: 0,
+          todayFocusedMinutes: 0,
+          weeklyFocusedMinutes: 0,
+          monthlyFocusedMinutes: 0,
+          xpPoints: 0,
+          level: 1,
+          preferences: {
+            dailyGoalMinutes: 60,
+            weeklyGoalMinutes: 300,
+            gentleBreakReminder: false,
+            dailyGoalCelebration: false,
+            weeklyDigestSummary: false,
+            calmVisualDefault: false,
+          },
+          createdAt: nowIso,
+        });
+
+      if (!Array.isArray(db.subscriptionPayments)) db.subscriptionPayments = [];
+
+      // Secondary deduplication guard against duplicate providerTransactionId
+      const duplicatePaymentTx =
+        event.providerTransactionId &&
+        db.subscriptionPayments.some(
+          (p) =>
+            p.provider === event.provider &&
+            p.providerTransactionId === event.providerTransactionId
+        );
+
+      if (event.eventType === 'payment.succeeded' || event.eventType === 'subscription.renewed') {
+        const cycle = event.billingCycle ?? sub.billingCycle;
+        const amountUsd = event.amountUsd > 0 ? event.amountUsd : sub.contractPriceUsd || sub.monthlyPriceUsd;
+        const nextEndIso = addBillingCycleIso(
+          Math.max(nowMs, Date.parse(sub.endDate) || nowMs),
+          cycle
+        );
+        invoiceNumber =
+          event.invoiceNumber ??
+          `INV-${new Date(nowMs).getUTCFullYear()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+
+        if (!duplicatePaymentTx) {
+          db.subscriptionPayments.unshift({
+            id: generateId('pay'),
+            subscriptionId: sub.id,
+            organizationId: org.id,
+            amountUsd,
+            currency: sub.currency,
+            status: 'paid',
+            billingPeriodStart: nowIso,
+            billingPeriodEnd: nextEndIso,
+            dueDate: nowIso,
+            paidAt: event.occurredAt || nowIso,
+            method: 'card',
+            invoiceNumber,
+            provider: event.provider,
+            providerTransactionId: event.providerTransactionId,
+            receiptUrl: event.receiptUrl,
+            notes: `Verified ${event.provider} webhook (${event.externalEventId})`,
+            recordedById: systemActor.id,
+            recordedByName: `${event.provider.toUpperCase()} Verified Webhook`,
+            createdAt: nowIso,
+          });
+        }
+
+        sub.status = 'active';
+        sub.isTrial = false;
+        sub.paymentStatus = 'paid';
+        sub.outstandingBalanceUsd = 0;
+        sub.accessBlocked = false;
+        sub.failedPaymentRetries = 0;
+        sub.nextPaymentRetryAt = undefined;
+        sub.gracePeriodEndsAt = undefined;
+        sub.lastPaymentDate = event.occurredAt || nowIso;
+        sub.endDate = nextEndIso;
+        sub.nextBillingDate = nextEndIso;
+        sub.paymentProvider = event.provider;
+        if (event.providerCustomerId) sub.providerCustomerId = event.providerCustomerId;
+        if (event.providerSubscriptionId) sub.providerSubscriptionId = event.providerSubscriptionId;
+        sub.updatedAt = nowIso;
+
+        org.subscriptionStatus = 'active';
+        org.accessBlocked = false;
+
+        appendSubscriptionHistory(db, {
+          subscriptionId: sub.id,
+          organizationId: org.id,
+          organizationName: org.name,
+          action: 'payment_recorded',
+          actorId: systemActor.id,
+          actorName: `${event.provider.toUpperCase()} Webhook`,
+          actorRole: 'platform:platform_admin',
+          reason: `Verified payment of $${amountUsd} (${invoiceNumber})`,
+          newValues: { status: sub.status, paymentStatus: sub.paymentStatus, endDate: sub.endDate },
+          createdAt: nowIso,
+        });
+
+        appendAudit(
+          db,
+          systemActor,
+          'BILLING_WEBHOOK_PAYMENT_SUCCEEDED',
+          `Verified ${event.provider} payment $${amountUsd} for ${org.name} (${invoiceNumber})`,
+          org.id,
+          sub.id
+        );
+
+        if (sub.contactEmail) {
+          emailNotification = {
+            to: sub.contactEmail,
+            type: 'subscription_receipt',
+            variables: {
+              platformName,
+              recipientName: sub.adminName || org.name,
+              organizationName: org.name,
+              amountFormatted: `$${amountUsd.toFixed(2)} ${event.currency}`,
+              invoiceNumber,
+              ...(event.receiptUrl ? { actionUrl: event.receiptUrl } : {}),
+            },
+          };
+        }
+      } else if (event.eventType === 'payment.failed' || event.eventType === 'subscription.past_due') {
+        const retries = (sub.failedPaymentRetries ?? 0) + 1;
+        const maxRetries = PAYMENT_RETRY_SCHEDULE_DAYS.length;
+        const nextRetryIso = computeNextRetryIso(retries - 1, nowMs);
+        const amountUsd = event.amountUsd > 0 ? event.amountUsd : sub.monthlyPriceUsd;
+        invoiceNumber =
+          event.invoiceNumber ??
+          `INV-FAIL-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+
+        if (!duplicatePaymentTx) {
+          db.subscriptionPayments.unshift({
+            id: generateId('pay'),
+            subscriptionId: sub.id,
+            organizationId: org.id,
+            amountUsd,
+            currency: sub.currency,
+            status: 'failed',
+            billingPeriodStart: sub.startDate,
+            billingPeriodEnd: sub.endDate,
+            dueDate: nowIso,
+            method: 'card',
+            invoiceNumber,
+            provider: event.provider,
+            providerTransactionId: event.providerTransactionId,
+            notes: event.failureReason || `Verified ${event.provider} payment failure`,
+            recordedById: systemActor.id,
+            recordedByName: `${event.provider.toUpperCase()} Verified Webhook`,
+            createdAt: nowIso,
+          });
+        }
+
+        sub.failedPaymentRetries = retries;
+        sub.nextPaymentRetryAt = nextRetryIso;
+        sub.paymentStatus = 'failed';
+        sub.outstandingBalanceUsd = Math.max(sub.outstandingBalanceUsd, amountUsd);
+        sub.paymentProvider = event.provider;
+        sub.updatedAt = nowIso;
+
+        if (retries > maxRetries && sub.blockWhenUnpaid) {
+          sub.status = 'suspended';
+          sub.accessBlocked = true;
+          sub.suspensionReason = `Automatic suspension after ${retries} consecutive failed payments.`;
+          org.subscriptionStatus = 'suspended';
+          org.accessBlocked = true;
+          revokeOrgSessionsInDb(db, org.id, 'payment_retries_exhausted');
+        } else {
+          sub.gracePeriodEndsAt =
+            sub.gracePeriodEndsAt ??
+            new Date(nowMs + (sub.gracePeriodDays || 7) * 24 * 60 * 60 * 1000).toISOString();
+        }
+
+        appendAudit(
+          db,
+          systemActor,
+          'BILLING_WEBHOOK_PAYMENT_FAILED',
+          `Verified ${event.provider} payment failure #${retries} for ${org.name} ($${amountUsd})`,
+          org.id,
+          sub.id
+        );
+
+        if (sub.contactEmail) {
+          emailNotification = {
+            to: sub.contactEmail,
+            type: 'payment_failure',
+            variables: {
+              platformName,
+              recipientName: sub.adminName || org.name,
+              organizationName: org.name,
+              reason: event.failureReason || 'Your card or billing method was declined.',
+              nextRetryAt: nextRetryIso ?? 'Account suspended pending payment update',
+            },
+          };
+        }
+      } else if (event.eventType === 'subscription.cancelled') {
+        sub.status = 'cancelled';
+        sub.autoRenew = false;
+        sub.accessBlocked = true;
+        sub.cancellationReason = event.failureReason || `Cancelled via ${event.provider} billing webhook.`;
+        sub.updatedAt = nowIso;
+        org.subscriptionStatus = 'cancelled';
+        org.accessBlocked = true;
+        revokeOrgSessionsInDb(db, org.id, 'webhook_subscription_cancelled');
+        appendAudit(
+          db,
+          systemActor,
+          'BILLING_WEBHOOK_SUBSCRIPTION_CANCELLED',
+          `Subscription cancelled via ${event.provider} webhook for ${org.name}`,
+          org.id,
+          sub.id
+        );
+      } else if (event.eventType === 'refund.issued') {
+        const amountUsd = event.amountUsd;
+        invoiceNumber =
+          event.invoiceNumber ??
+          `REF-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+        if (!duplicatePaymentTx) {
+          db.subscriptionPayments.unshift({
+            id: generateId('pay'),
+            subscriptionId: sub.id,
+            organizationId: org.id,
+            amountUsd,
+            currency: sub.currency,
+            status: 'refunded',
+            billingPeriodStart: sub.startDate,
+            billingPeriodEnd: sub.endDate,
+            dueDate: nowIso,
+            paidAt: event.occurredAt || nowIso,
+            method: 'card',
+            invoiceNumber,
+            provider: event.provider,
+            providerTransactionId: event.providerTransactionId,
+            notes: `Verified ${event.provider} refund (${event.externalEventId})`,
+            recordedById: systemActor.id,
+            recordedByName: `${event.provider.toUpperCase()} Verified Webhook`,
+            createdAt: nowIso,
+          });
+        }
+        appendAudit(
+          db,
+          systemActor,
+          'BILLING_WEBHOOK_REFUND_ISSUED',
+          `Verified ${event.provider} refund $${amountUsd} for ${org.name}`,
+          org.id,
+          sub.id
+        );
+      }
+
+      db.processedWebhookEvents!.unshift({
+        id: generateId('whk'),
+        provider: event.provider,
+        externalEventId: event.externalEventId,
+        eventType: event.eventType,
+        organizationId: org.id,
+        payloadSha256: event.payloadSha256,
+        processedAt: nowIso,
+      });
+      // Bound in-memory webhook log to last 10,000 events while preserving idempotency
+      if (db.processedWebhookEvents!.length > 10_000) {
+        db.processedWebhookEvents!.length = 10_000;
+      }
+    });
+
+    if (emailNotification) {
+      void this.emailDispatcher(emailNotification);
+    }
+
+    return {
+      processed: !duplicate,
+      duplicate,
+      organizationId: event.organizationId,
+      eventType: event.eventType,
+      invoiceNumber,
+    };
+  }
+
+  async runMaintenanceSweep(asOfIso?: string): Promise<{
+    prunedSessions: number;
+    prunedResets: number;
+    prunedEmailVerifications: number;
+    checkedSubscriptions: number;
+  }> {
+    const nowMs = asOfIso ? Date.parse(asOfIso) : Date.now();
+    let prunedSessions = 0;
+    let prunedResets = 0;
+    let prunedEmailVerifications = 0;
+    let checkedSubscriptions = 0;
+
+    await this.store.transact((db) => {
+      this.ensureSecurityCollections(db);
+      const retentionCutoffMs = nowMs - 7 * 24 * 60 * 60 * 1000;
+
+      const beforeSessions = db.sessions!.length;
+      db.sessions = db.sessions!.filter((s) => {
+        const expMs = Date.parse(s.expiresAt);
+        const revMs = s.revokedAt ? Date.parse(s.revokedAt) : Number.POSITIVE_INFINITY;
+        return expMs > retentionCutoffMs && revMs > retentionCutoffMs;
+      });
+      prunedSessions = beforeSessions - db.sessions.length;
+
+      const beforeResets = db.passwordResets.length;
+      db.passwordResets = db.passwordResets.filter((r) => r.expiresAt > nowMs && !r.used);
+      prunedResets = beforeResets - db.passwordResets.length;
+
+      const beforeVerifs = db.emailVerifications!.length;
+      db.emailVerifications = db.emailVerifications!.filter((v) => v.expiresAt > nowMs && !v.used);
+      prunedEmailVerifications = beforeVerifs - db.emailVerifications.length;
+
+      checkedSubscriptions = (db.subscriptions ?? []).length;
+    });
+
+    this.syncSubscriptionsIfNeeded(nowMs);
+    return {
+      prunedSessions,
+      prunedResets,
+      prunedEmailVerifications,
+      checkedSubscriptions,
+    };
+  }
+
+  getSystemReadinessReport(actorId: string) {
+    const db = this.store.read();
+    const actor = db.users.find((u) => u.id === actorId);
+    if (!actor || !isPlatformAdmin(actor.role)) {
+      this.failAuthz(
+        actorId,
+        403,
+        'PLATFORM_ADMIN_REQUIRED',
+        'Only the Root Platform Owner can access system infrastructure readiness reports.'
+      );
+    }
+
+    const nowMs = Date.now();
+    const activeSessionsCount = (db.sessions ?? []).filter(
+      (s) => !s.revokedAt && Date.parse(s.expiresAt) > nowMs
+    ).length;
+
+    return {
+      generatedAt: new Date().toISOString(),
+      storageRevision: this.store.getRevision(),
+      backups: this.store.listBackups().slice(0, 15),
+      postgresMigration: inspectPostgresMigrationReadiness(db),
+      paymentGateway: getPaymentGatewayStatus(),
+      emailService: getEmailServiceStatus(),
+      auditIntegrity: verifyAuditChain(db.auditLogs),
+      activeSessionsCount,
+      mfaPolicy: db.platformSettings?.mfaPolicy ?? 'required_for_admins',
+      requireEmailVerification: Boolean(db.platformSettings?.requireEmailVerification),
+    };
+  }
+
+  async createVerifiedBackup(
+    actorId: string,
+    sid: string,
+    label?: string,
+    stepUpPassword?: string
+  ) {
+    const dbRead = this.store.read();
+    const actor = dbRead.users.find((u) => u.id === actorId);
+    if (!actor || !isPlatformAdmin(actor.role)) {
+      this.failAuthz(
+        actorId,
+        403,
+        'PLATFORM_ADMIN_REQUIRED',
+        'Only the Root Platform Owner can create platform backups.'
+      );
+    }
+    this.assertSuperAdminStepUp(dbRead, actor, sid, stepUpPassword);
+    const snapshot = this.store.createBackup(label || 'platform-manual');
+    await this.store.update((db) => {
+      const targetActor = db.users.find((u) => u.id === actorId)!;
+      appendAudit(
+        db,
+        targetActor,
+        'PLATFORM_BACKUP_CREATED',
+        `Created verified backup ${snapshot.filename} (rev=${snapshot.revision}, sha256=${snapshot.sha256.slice(0, 12)}...)`,
+        'platform-root',
+        snapshot.backupId
+      );
+    });
+    return {
+      backupId: snapshot.backupId,
+      filename: snapshot.filename,
+      createdAt: snapshot.createdAt,
+      sizeBytes: snapshot.sizeBytes,
+      sha256: snapshot.sha256,
+      revision: snapshot.revision,
+    };
   }
 }

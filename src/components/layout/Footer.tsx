@@ -1,5 +1,6 @@
 import { useFocusApp } from '../../context/FocusAppContext';
 import { APP_EXTENDED_COPY } from '../../i18n/appCopy';
+import { PUBLIC_LANDING_COPY } from '../../i18n/landingCopy';
 import { useI18n } from '../../i18n/I18nContext';
 import type { PlatformSection } from '../../types/navigation';
 
@@ -10,6 +11,7 @@ interface FooterProps {
 export function Footer({ onNavigate }: FooterProps) {
   const { t, locale, localeConfig } = useI18n();
   const ext = APP_EXTENDED_COPY[locale];
+  const landingCopy = PUBLIC_LANDING_COPY[locale];
   const { effectiveCurrency } = useFocusApp();
 
   return (
@@ -24,9 +26,7 @@ export function Footer({ onNavigate }: FooterProps) {
               ·
             </span>
             <span className="text-xs text-slate-500 dark:text-[#A3A3A3]">
-              {locale === 'he'
-                ? 'מיקוד ארגוני, מעורבות עובדים ותגמולים עסקיים'
-                : 'Enterprise Workplace Focus & Employee Rewards'}
+              {landingCopy.footerSubtitle}
             </span>
           </div>
           <p className="text-xs text-slate-500 dark:text-[#A3A3A3]">{t.footer.copyright}</p>

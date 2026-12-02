@@ -293,3 +293,123 @@ export function decryptOpaqueSecret(payload: string | undefined | null): string 
 export function generateId(prefix: string): string {
   return `${prefix}-${crypto.randomBytes(6).toString('hex')}`;
 }
+
+// ============================================================================
+// RFC 6238 TOTP Multi-Factor Authentication (Zero external dependencies)
+// ============================================================================
+
+const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+
+export function base32Encode(buf: Buffer): string {
+  let bits = 0;
+  let value = 0;
+  let output = '';
+  for (const byte of buf) {
+    value = (value << 8) | byte;
+    bits += 8;
+    while (bits >= 5) {
+      output += BASE32_ALPHABET[(value >>> (bits - 5)) & 31]!;
+      bits -= 5;
+    }
+  }
+  if (bits > 0) {
+    output += BASE32_ALPHABET[(value << (5 - bits)) & 31]!;
+  }
+  return output;
+}
+
+export function base32Decode(encoded: string): Buffer {
+  const clean = encoded.trim().toUpperCase().replace(/=+$/g, '').replace(/\s+/g, '');
+  let bits = 0;
+  let value = 0;
+  const bytes: number[] = [];
+  for (const char of clean) {
+    const idx = BASE32_ALPHABET.indexOf(char);
+    if (idx === -1) {
+      throw new Error('Invalid Base32 TOTP secret.');
+    }
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      bytes.push((value >>> (bits - 8)) & 255);
+      bits -= 8;
+    }
+  }
+  return Buffer.from(bytes);
+}
+
+export function generateTotpSecret(numBytes = 20): string {
+  return base32Encode(crypto.randomBytes(numBytes));
+}
+
+export function buildTotpUri(params: {
+  issuer: string;
+  accountEmail: string;
+  secret: string;
+}): string {
+  const issuer = encodeURIComponent(params.issuer);
+  const label = encodeURIComponent(`${params.issuer}:${params.accountEmail}`);
+  return `otpauth://totp/${label}?secret=${encodeURIComponent(params.secret)}&issuer=${issuer}&algorithm=SHA1&digits=6&period=30`;
+}
+
+export function generateTotpCode(secret: string, timestampMs = Date.now(), periodSec = 30): string {
+  const key = base32Decode(secret);
+  const step = Math.floor(timestampMs / 1000 / periodSec);
+  const counter = Buffer.alloc(8);
+  counter.writeUInt32BE(Math.floor(step / 0x100000000), 0);
+  counter.writeUInt32BE(step >>> 0, 4);
+
+  const hmac = crypto.createHmac('sha1', key).update(counter).digest();
+  const offset = hmac[hmac.length - 1]! & 0x0f;
+  const binary =
+    ((hmac[offset]! & 0x7f) << 24) |
+    ((hmac[offset + 1]! & 0xff) << 16) |
+    ((hmac[offset + 2]! & 0xff) << 8) |
+    (hmac[offset + 3]! & 0xff);
+  return String(binary % 1_000_000).padStart(6, '0');
+}
+
+export function verifyTotpCode(
+  secret: string,
+  candidateCode: string,
+  options?: { timestampMs?: number; windowSteps?: number; lastUsedStep?: number; periodSec?: number }
+): { valid: boolean; matchedStep?: number; replayed?: boolean } {
+  const clean = candidateCode.trim().replace(/\s+/g, '');
+  if (!/^\d{6}$/.test(clean)) {
+    return { valid: false };
+  }
+  const timestampMs = options?.timestampMs ?? Date.now();
+  const periodSec = options?.periodSec ?? 30;
+  const windowSteps = options?.windowSteps ?? 1;
+  const currentStep = Math.floor(timestampMs / 1000 / periodSec);
+
+  for (let delta = -windowSteps; delta <= windowSteps; delta += 1) {
+    const step = currentStep + delta;
+    if (step < 0) continue;
+    const expected = generateTotpCode(secret, step * periodSec * 1000, periodSec);
+    const a = Buffer.from(clean, 'utf8');
+    const b = Buffer.from(expected, 'utf8');
+    if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+      if (typeof options?.lastUsedStep === 'number' && step <= options.lastUsedStep) {
+        return { valid: false, matchedStep: step, replayed: true };
+      }
+      return { valid: true, matchedStep: step };
+    }
+  }
+  return { valid: false };
+}
+
+export function generateMfaBackupCodes(count = 8): {
+  plaintextCodes: string[];
+  codeHashes: string[];
+} {
+  const plaintextCodes: string[] = [];
+  const codeHashes: string[] = [];
+  for (let i = 0; i < count; i += 1) {
+    const raw = generateReadableAccessCode('MFA').replace(/^MFA-/, '');
+    plaintextCodes.push(raw);
+    codeHashes.push(hashOpaqueSecret(normalizeAccessCode(raw)));
+  }
+  return { plaintextCodes, codeHashes };
+}
+

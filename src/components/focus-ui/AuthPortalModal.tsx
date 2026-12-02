@@ -71,6 +71,7 @@ export function AuthPortalModal({
     publicBootstrap,
     workspace,
     signIn,
+    verifyEmailToken,
     bootstrapInitialAdmin,
     acceptInvitation,
     registerBusinessOwner,
@@ -80,6 +81,9 @@ export function AuthPortalModal({
     switchRole,
     busy,
     error,
+    lastErrorCode,
+    sessionExpiredNotice,
+    dismissSessionExpiredNotice,
     clearMessages,
     onboardingOpen,
     closeOnboarding,
@@ -100,6 +104,14 @@ export function AuthPortalModal({
   // Sign In state (no manual role selector)
   const [loginEmail, setLoginEmail] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
+  const [rememberMe, setRememberMe] = useState(false);
+  const [mfaChallengeVisible, setMfaChallengeVisible] = useState(false);
+  const [mfaUseRecoveryCode, setMfaUseRecoveryCode] = useState(false);
+  const [mfaCodeInput, setMfaCodeInput] = useState('');
+  const [emailVerifyVisible, setEmailVerifyVisible] = useState(false);
+  const [emailVerifyTokenInput, setEmailVerifyTokenInput] = useState('');
+  const [emailVerifySuccess, setEmailVerifySuccess] = useState<string | null>(null);
+  const [emailVerifyBusy, setEmailVerifyBusy] = useState(false);
 
   // Business Owner Paid Setup state
   const [ownerBizName, setOwnerBizName] = useState('');
@@ -256,7 +268,8 @@ export function AuthPortalModal({
     try {
       const info = await focusApi.previewBusinessOnboardingInvite(trimmed);
       setBizInvitePreview(info);
-      if (info.intendedCompanyName && !bizInviteName) setBizInviteName(info.intendedCompanyName);
+      if (info.targetOrganizationName) setBizInviteName(info.targetOrganizationName);
+      else if (info.intendedCompanyName && !bizInviteName) setBizInviteName(info.intendedCompanyName);
       if (info.intendedEmail && !bizInviteEmail) setBizInviteEmail(info.intendedEmail);
       if (!info.trialEnabled) setBizInviteStartTrial(false);
     } catch (err) {
@@ -295,12 +308,83 @@ export function AuthPortalModal({
     }
   };
 
+  // Reveal MFA challenge or Email Verification form automatically when backend returns 403 code
+  useEffect(() => {
+    if (lastErrorCode === 'MFA_REQUIRED' || lastErrorCode === 'INVALID_MFA_CODE') {
+      setMfaChallengeVisible(true);
+    }
+    if (lastErrorCode === 'EMAIL_VERIFICATION_REQUIRED') {
+      setEmailVerifyVisible(true);
+    }
+  }, [lastErrorCode]);
+
+  // Detect ?verifyEmailToken=... or /verify-email?token=... deep links
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const deepToken =
+      params.get('verifyEmailToken')?.trim() ||
+      (window.location.pathname.includes('verify-email') ? params.get('token')?.trim() : '') ||
+      '';
+    if (deepToken.length >= 12) {
+      setEmailVerifyTokenInput(deepToken);
+      setEmailVerifyVisible(true);
+      openAuthModal('signin');
+    }
+  }, [openAuthModal]);
+
   const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const signedInRole = await signIn(loginEmail, loginPassword);
+    setEmailVerifySuccess(null);
+    const trimmedMfa = mfaCodeInput.trim();
+    const mfaPayload =
+      mfaChallengeVisible && trimmedMfa
+        ? mfaUseRecoveryCode
+          ? { recoveryCode: trimmedMfa }
+          : { totpCode: trimmedMfa }
+        : undefined;
+    const signedInRole = await signIn(loginEmail, loginPassword, {
+      ...(mfaPayload ?? {}),
+      rememberMe,
+    });
     if (signedInRole) {
       setLoginPassword('');
+      setMfaCodeInput('');
+      setMfaChallengeVisible(false);
+      setMfaUseRecoveryCode(false);
+      setEmailVerifyVisible(false);
+      dismissSessionExpiredNotice();
       navigateForRole(signedInRole);
+    }
+  };
+
+  const handleVerifyEmailAtSignIn = async () => {
+    const cleanToken = emailVerifyTokenInput.trim();
+    if (cleanToken.length < 12) return;
+    setEmailVerifyBusy(true);
+    setEmailVerifySuccess(null);
+    try {
+      const res = await verifyEmailToken(cleanToken);
+      if (res?.verified) {
+        setEmailVerifySuccess(
+          locale === 'he'
+            ? `האימייל ${res.email} אומת בהצלחה. כעת ניתן להתחבר.`
+            : locale === 'ka'
+            ? `ელფოსტა ${res.email} დადასტურებულია. ახლა შეგიძლიათ შესვლა.`
+            : `Email ${res.email} verified. You can now sign in.`
+        );
+        setEmailVerifyTokenInput('');
+        setEmailVerifyVisible(false);
+        if (typeof window !== 'undefined' && (window.location.search.includes('verifyEmailToken=') || window.location.pathname.includes('verify-email'))) {
+          const nextUrl = new URL(window.location.href);
+          nextUrl.searchParams.delete('verifyEmailToken');
+          nextUrl.searchParams.delete('token');
+          if (nextUrl.pathname.includes('verify-email')) nextUrl.pathname = '/';
+          window.history.replaceState({}, '', nextUrl.toString());
+        }
+      }
+    } finally {
+      setEmailVerifyBusy(false);
     }
   };
 
@@ -358,15 +442,16 @@ export function AuthPortalModal({
 
   const handleBizInviteSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    const isOrgBound = Boolean(bizInvitePreview?.targetOrganizationId);
     const role = await registerWithBusinessInvite({
       codeOrToken: pendingBusinessInviteCode.trim(),
-      businessName: bizInviteName.trim() || undefined,
+      businessName: isOrgBound ? undefined : bizInviteName.trim() || undefined,
       ownerName: bizInviteOwnerName.trim(),
       email: bizInviteEmail.trim(),
       password: bizInvitePassword,
       phoneNumber: bizInvitePhone.trim() || undefined,
-      startTrial: bizInviteStartTrial,
-      paymentConfirmed: bizInviteStartTrial ? false : bizInvitePaymentConfirmed,
+      startTrial: isOrgBound ? false : bizInviteStartTrial,
+      paymentConfirmed: isOrgBound ? true : bizInviteStartTrial ? false : bizInvitePaymentConfirmed,
     });
     if (role) {
       setBizInvitePassword('');
@@ -918,6 +1003,25 @@ export function AuthPortalModal({
             {/* OPTION C: Already Have an Account? (Email & Password ONLY — NO manual role picker) */}
             {effectiveTab === 'signin' && (
               <form onSubmit={handleLoginSubmit} className="mt-5 space-y-4">
+                {sessionExpiredNotice && (
+                  <div
+                    role="status"
+                    className="flex items-start justify-between gap-3 rounded-xl border border-[#D4AF37]/45 bg-[#D4AF37]/10 px-3.5 py-2.5 text-xs font-medium text-slate-900 dark:border-[#F5C518]/35 dark:bg-[#181408] dark:text-[#FFE26A]"
+                  >
+                    <div className="flex items-start gap-2">
+                      <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-[#8B6D1B] dark:text-[#F5C518]" aria-hidden="true" />
+                      <span>{sessionExpiredNotice}</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={dismissSessionExpiredNotice}
+                      aria-label={ext.auth.closeAria}
+                      className="shrink-0 rounded p-0.5 text-slate-500 hover:text-slate-900 dark:text-[#A3A3A3] dark:hover:text-white"
+                    >
+                      <X className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
+                )}
                 <p className="text-xs text-slate-600 dark:text-[#A3A3A3]">
                   {entry.signInAutoRouteNote}
                 </p>
@@ -949,21 +1053,189 @@ export function AuthPortalModal({
                     className="mt-1.5 min-h-[44px] w-full rounded-xl border border-[#E2DED5] bg-[#F7F6F2] px-3.5 text-sm text-slate-950 outline-none transition-shadow focus:border-[#D4AF37] focus:ring-2 focus:ring-[#D4AF37]/20 dark:border-white/[0.1] dark:bg-[#0A0A0A] dark:text-[#FFFFFF]"
                   />
                 </div>
+
+                {/* Persistent Login ("Remember Me") */}
+                <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-[#E2DED5] bg-[#F7F6F2]/70 px-3.5 py-2.5 dark:border-white/[0.08] dark:bg-[#0A0A0A]/80">
+                  <input
+                    type="checkbox"
+                    checked={rememberMe}
+                    onChange={(e) => setRememberMe(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 shrink-0 rounded accent-[#D4AF37]"
+                  />
+                  <span className="min-w-0">
+                    <span className="block text-xs font-semibold text-slate-900 dark:text-[#FFFFFF]">
+                      {locale === 'he'
+                        ? 'זכור אותי במכשיר זה'
+                        : locale === 'ka'
+                        ? 'დამიმახსოვრე ამ მოწყობილობაზე'
+                        : 'Remember Me'}
+                    </span>
+                    <span className="mt-0.5 block text-[11px] leading-snug text-slate-500 dark:text-[#A3A3A3]">
+                      {locale === 'he'
+                        ? 'הישאר מחובר במכשיר זה באמצעות הפעלה מאובטחת בניהול שרת. אימות דו-שלבי ומדיניות האבטחה נשארים בתוקף.'
+                        : locale === 'ka'
+                        ? 'დარჩით სისტემაში სერვერის მიერ მართული უსაფრთხო სესიით. 2FA და უსაფრთხოების წესები ძალაში რჩება.'
+                        : 'Stay signed in across restarts with a bounded, server-managed session. MFA and security policies still apply.'}
+                    </span>
+                  </span>
+                </label>
+
+                {mfaChallengeVisible && (
+                  <div className="luxury-card-gold space-y-3 rounded-xl p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 text-xs font-bold text-slate-950 dark:text-[#FFE26A]">
+                        <ShieldCheck className="h-4 w-4 text-[#8B6D1B] dark:text-[#F5C518]" aria-hidden="true" />
+                        <span>
+                          {locale === 'he'
+                            ? 'אימות דו-שלבי (2FA)'
+                            : locale === 'ka'
+                            ? 'ორფაქტორიანი ავთენტიფიკაცია (2FA)'
+                            : 'Two-Factor Authentication (2FA)'}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMfaUseRecoveryCode((v) => !v);
+                          setMfaCodeInput('');
+                        }}
+                        className="text-[11px] font-semibold text-[#8B6D1B] hover:underline dark:text-[#FFE26A]"
+                      >
+                        {mfaUseRecoveryCode
+                          ? locale === 'he'
+                            ? 'השתמש בקוד אפליקציית אימות'
+                            : locale === 'ka'
+                            ? 'აუთენტიფიკატორის კოდის გამოყენება'
+                            : 'Use 6-digit authenticator code'
+                          : locale === 'he'
+                          ? 'השתמש בקוד גיבוי חד-פעמי'
+                          : locale === 'ka'
+                          ? 'სარეზერვო კოდის გამოყენება'
+                          : 'Use a backup recovery code'}
+                      </button>
+                    </div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-[#E8D59A]">
+                      {mfaUseRecoveryCode
+                        ? locale === 'he'
+                          ? 'הזן קוד גיבוי חד-פעמי (לדוגמה XXXX-XXXX)'
+                          : locale === 'ka'
+                          ? 'შეიყვანეთ ერთჯერადი სარეზერვო კოდი (მაგ. XXXX-XXXX)'
+                          : 'Enter a single-use backup recovery code (e.g. XXXX-XXXX)'
+                        : locale === 'he'
+                        ? 'הזן קוד בן 6 ספרות מאפליקציית האימות'
+                        : locale === 'ka'
+                        ? 'შეიყვანეთ 6-ნიშნა კოდი აუთენტიფიკატორის აპიდან'
+                        : 'Enter the 6-digit code from your authenticator app'}
+                    </label>
+                    <input
+                      type="text"
+                      dir="ltr"
+                      required={mfaChallengeVisible}
+                      autoComplete="one-time-code"
+                      inputMode={mfaUseRecoveryCode ? 'text' : 'numeric'}
+                      value={mfaCodeInput}
+                      onChange={(e) => setMfaCodeInput(e.target.value)}
+                      placeholder={mfaUseRecoveryCode ? 'ABCD-EFGH' : '123456'}
+                      className="min-h-[42px] w-full rounded-xl border border-[#D4AF37]/40 bg-[#F7F6F2] px-3.5 font-mono text-sm tracking-widest text-slate-950 outline-none focus:border-[#D4AF37] dark:border-[#F5C518]/35 dark:bg-[#0A0A0A] dark:text-[#FFFFFF]"
+                    />
+                  </div>
+                )}
+
+                {emailVerifySuccess && (
+                  <div className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs font-semibold text-emerald-800 dark:border-emerald-800/50 dark:bg-emerald-950/40 dark:text-emerald-200">
+                    <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+                    <span>{emailVerifySuccess}</span>
+                  </div>
+                )}
+
+                {emailVerifyVisible && (
+                  <div className="luxury-card-gold space-y-3 rounded-xl p-4">
+                    <div className="flex items-center gap-2 text-xs font-bold text-slate-950 dark:text-[#FFE26A]">
+                      <MailCheck className="h-4 w-4 text-[#8B6D1B] dark:text-[#F5C518]" aria-hidden="true" />
+                      <span>
+                        {locale === 'he'
+                          ? 'אימות כתובת אימייל'
+                          : locale === 'ka'
+                          ? 'ელფოსტის დადასტურება'
+                          : 'Verify Your Email Address'}
+                      </span>
+                    </div>
+                    <p className="text-[11px] leading-relaxed text-slate-600 dark:text-[#A3A3A3]">
+                      {locale === 'he'
+                        ? 'הדבק את קוד האימות שנשלח לכתובת האימייל שלך כדי להשלים את אימות החשבון.'
+                        : locale === 'ka'
+                        ? 'ჩასვით თქვენს ელფოსტაზე გამოგზავნილი დადასტურების ტოკენი ანგარიშის გასააქტიურებლად.'
+                        : 'Paste the verification code from your email to verify your account before signing in.'}
+                    </p>
+                    <div className="flex flex-col gap-2 sm:flex-row">
+                      <input
+                        type="text"
+                        dir="ltr"
+                        value={emailVerifyTokenInput}
+                        onChange={(e) => setEmailVerifyTokenInput(e.target.value)}
+                        placeholder={
+                          locale === 'he'
+                            ? 'קוד אימות אימייל'
+                            : locale === 'ka'
+                            ? 'დადასტურების ტოკენი'
+                            : 'Email verification code'
+                        }
+                        className="min-h-[40px] flex-1 rounded-xl border border-[#D4AF37]/40 bg-[#F7F6F2] px-3 font-mono text-xs text-slate-950 outline-none focus:border-[#D4AF37] dark:border-[#F5C518]/35 dark:bg-[#0A0A0A] dark:text-[#FFFFFF]"
+                      />
+                      <button
+                        type="button"
+                        disabled={emailVerifyBusy || emailVerifyTokenInput.trim().length < 12}
+                        onClick={() => void handleVerifyEmailAtSignIn()}
+                        className="btn-gold-luxury min-h-[40px] shrink-0 rounded-xl px-4 text-xs disabled:opacity-60"
+                      >
+                        {locale === 'he'
+                          ? 'אמת אימייל'
+                          : locale === 'ka'
+                          ? 'დადასტურება'
+                          : 'Verify Email'}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                  <button
-                    type="button"
-                    onClick={() => openAuthModal('forgot')}
-                    className="text-xs font-medium text-[#8B6D1B] hover:underline dark:text-[#FFE26A]"
-                  >
-                    {ext.auth.forgotLink}
-                  </button>
+                  <div className="flex flex-wrap items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => openAuthModal('forgot')}
+                      className="text-xs font-medium text-[#8B6D1B] hover:underline dark:text-[#FFE26A]"
+                    >
+                      {ext.auth.forgotLink}
+                    </button>
+                    {!emailVerifyVisible && (
+                      <button
+                        type="button"
+                        onClick={() => setEmailVerifyVisible(true)}
+                        className="text-xs font-medium text-slate-500 hover:text-[#8B6D1B] hover:underline dark:text-[#A3A3A3] dark:hover:text-[#FFE26A]"
+                      >
+                        {locale === 'he'
+                          ? 'יש לך קוד אימות אימייל?'
+                          : locale === 'ka'
+                          ? 'გაქვთ ელფოსტის კოდი?'
+                          : 'Verify email code'}
+                      </button>
+                    )}
+                  </div>
                   <button
                     type="submit"
                     disabled={busy}
                     className="btn-gold-luxury inline-flex min-h-[44px] items-center gap-2 rounded-xl px-6 py-2.5 text-sm disabled:opacity-60"
                   >
                     <LogIn className="h-4 w-4" aria-hidden="true" />
-                    <span>{ext.auth.signInTab}</span>
+                    <span>
+                      {mfaChallengeVisible
+                        ? locale === 'he'
+                          ? 'אמת והתחבר'
+                          : locale === 'ka'
+                          ? 'დადასტურება და შესვლა'
+                          : 'Verify & Sign In'
+                        : ext.auth.signInTab}
+                    </span>
                   </button>
                 </div>
               </form>
@@ -1139,10 +1411,19 @@ export function AuthPortalModal({
                 {bizInvitePreview && (
                   <div className="luxury-card-gold rounded-xl p-4 text-xs">
                     <p className="font-bold text-slate-950 dark:text-[#FFFFFF]">
-                      {bizInvitePreview.intendedCompanyName || 'FOCUS Enterprise Workspace'} (
-                      {bizInvitePreview.codePreview})
+                      {bizInvitePreview.targetOrganizationName ||
+                        bizInvitePreview.intendedCompanyName ||
+                        'FOCUS Enterprise Workspace'}{' '}
+                      ({bizInvitePreview.codePreview})
                     </p>
                     <p className="mt-1 text-[#8B6D1B] dark:text-[#FFE26A]">
+                      {bizInvitePreview.targetOrganizationId
+                        ? locale === 'he'
+                          ? 'קוד משויך לארגון ספציפי · '
+                          : locale === 'ka'
+                          ? 'ორგანიზაციაზე მიბმული კოდი · '
+                          : 'Bound to assigned organization · '
+                        : ''}
                       {bizInvitePreview.planTier ? `Plan: ${bizInvitePreview.planTier.toUpperCase()} · ` : ''}
                       {bizInvitePreview.seatLimit ? `${bizInvitePreview.seatLimit} seats · ` : ''}
                       {entry.assignedRoleLabel}: {ext.roles['work:owner']}
@@ -1161,10 +1442,15 @@ export function AuthPortalModal({
                           type="text"
                           required
                           minLength={2}
-                          value={bizInviteName}
+                          readOnly={Boolean(bizInvitePreview.targetOrganizationId)}
+                          value={
+                            bizInvitePreview.targetOrganizationName ?? bizInviteName
+                          }
                           onChange={(e) => setBizInviteName(e.target.value)}
                           placeholder={entry.businessNamePlaceholder}
-                          className="mt-1 min-h-[42px] w-full rounded-xl border border-[#E2DED5] bg-[#F7F6F2] px-3.5 text-sm text-slate-950 outline-none focus:border-[#D4AF37] dark:border-white/[0.1] dark:bg-[#0A0A0A] dark:text-[#FFFFFF]"
+                          className={`mt-1 min-h-[42px] w-full rounded-xl border border-[#E2DED5] bg-[#F7F6F2] px-3.5 text-sm text-slate-950 outline-none focus:border-[#D4AF37] dark:border-white/[0.1] dark:bg-[#0A0A0A] dark:text-[#FFFFFF] ${
+                            bizInvitePreview.targetOrganizationId ? 'cursor-not-allowed opacity-80' : ''
+                          }`}
                         />
                       </div>
                       <div>
@@ -1228,48 +1514,57 @@ export function AuthPortalModal({
                       </div>
                     </div>
 
-                    <div className="flex flex-wrap gap-3 text-xs">
-                      {bizInvitePreview.trialEnabled && (
-                        <label className="flex items-center gap-2 font-semibold text-slate-800 dark:text-[#FFFFFF]">
-                          <input
-                            type="radio"
-                            name="bizInviteBillingMode"
-                            checked={bizInviteStartTrial}
-                            onChange={() => setBizInviteStartTrial(true)}
-                            className="accent-[#F5C518]"
-                          />
-                          <span>{entry.bizInviteActivateTrial}</span>
-                        </label>
-                      )}
-                      <label className="flex items-center gap-2 font-semibold text-slate-800 dark:text-[#FFFFFF]">
-                        <input
-                          type="radio"
-                          name="bizInviteBillingMode"
-                          checked={!bizInviteStartTrial}
-                          onChange={() => setBizInviteStartTrial(false)}
-                          className="accent-[#F5C518]"
-                        />
-                        <span>{entry.bizInviteActivatePaid}</span>
-                      </label>
-                    </div>
+                    {!bizInvitePreview.targetOrganizationId && (
+                      <>
+                        <div className="flex flex-wrap gap-3 text-xs">
+                          {bizInvitePreview.trialEnabled && (
+                            <label className="flex items-center gap-2 font-semibold text-slate-800 dark:text-[#FFFFFF]">
+                              <input
+                                type="radio"
+                                name="bizInviteBillingMode"
+                                checked={bizInviteStartTrial}
+                                onChange={() => setBizInviteStartTrial(true)}
+                                className="accent-[#F5C518]"
+                              />
+                              <span>{entry.bizInviteActivateTrial}</span>
+                            </label>
+                          )}
+                          <label className="flex items-center gap-2 font-semibold text-slate-800 dark:text-[#FFFFFF]">
+                            <input
+                              type="radio"
+                              name="bizInviteBillingMode"
+                              checked={!bizInviteStartTrial}
+                              onChange={() => setBizInviteStartTrial(false)}
+                              className="accent-[#F5C518]"
+                            />
+                            <span>{entry.bizInviteActivatePaid}</span>
+                          </label>
+                        </div>
 
-                    {!bizInviteStartTrial && (
-                      <label className="flex items-center gap-2.5 rounded-xl border border-[#F5C518]/35 bg-[#D4AF37]/10 px-4 py-2.5 text-xs font-semibold text-[#8B6D1B] dark:text-[#FFE26A]">
-                        <input
-                          type="checkbox"
-                          required
-                          checked={bizInvitePaymentConfirmed}
-                          onChange={(e) => setBizInvitePaymentConfirmed(e.target.checked)}
-                          className="h-4 w-4 accent-[#F5C518]"
-                        />
-                        <span>{entry.paymentConfirmLabel}</span>
-                      </label>
+                        {!bizInviteStartTrial && (
+                          <label className="flex items-center gap-2.5 rounded-xl border border-[#F5C518]/35 bg-[#D4AF37]/10 px-4 py-2.5 text-xs font-semibold text-[#8B6D1B] dark:text-[#FFE26A]">
+                            <input
+                              type="checkbox"
+                              required
+                              checked={bizInvitePaymentConfirmed}
+                              onChange={(e) => setBizInvitePaymentConfirmed(e.target.checked)}
+                              className="h-4 w-4 accent-[#F5C518]"
+                            />
+                            <span>{entry.paymentConfirmLabel}</span>
+                          </label>
+                        )}
+                      </>
                     )}
 
                     <div className="flex justify-end">
                       <button
                         type="submit"
-                        disabled={busy || (!bizInviteStartTrial && !bizInvitePaymentConfirmed)}
+                        disabled={
+                          busy ||
+                          (!bizInvitePreview.targetOrganizationId &&
+                            !bizInviteStartTrial &&
+                            !bizInvitePaymentConfirmed)
+                        }
                         className="btn-gold-luxury min-h-[44px] rounded-xl px-6 text-sm disabled:opacity-60"
                       >
                         {entry.completeBizInviteBtn}
@@ -1451,7 +1746,7 @@ export function AuthPortalModal({
                       required
                       value={setupEmail}
                       onChange={(e) => setSetupEmail(e.target.value)}
-                      placeholder="owner@company.com"
+                      placeholder="noamiosefi@gmail.com"
                       className="mt-1.5 min-h-[44px] w-full rounded-xl border border-[#E2DED5] bg-[#F7F6F2] px-3.5 text-sm text-slate-950 outline-none focus:border-[#D4AF37] dark:border-white/[0.1] dark:bg-[#0A0A0A] dark:text-[#FFFFFF]"
                     />
                   </div>

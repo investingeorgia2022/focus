@@ -18,11 +18,13 @@ import { motion } from 'motion/react';
 import { useFocusApp } from '../../context/FocusAppContext';
 import { APP_EXTENDED_COPY } from '../../i18n/appCopy';
 import {
+  localizeBenefitType,
   localizeChallenge,
   localizeChallengeCadence,
   localizeChallengeUnit,
   localizeOrganization,
-  localizeRewardTitle,
+  localizeRedemption,
+  localizeRewardItem,
   localizeStatus,
 } from '../../i18n/entityLocalizer';
 import { useI18n } from '../../i18n/I18nContext';
@@ -154,6 +156,47 @@ export function HomeDashboardView({
   const openTasksCount = pa?.tasksPendingCount ?? 0;
   const doneTasksCount = pa?.tasksCompletedCount ?? 0;
 
+  const availableCorporateBenefits = useMemo(() => {
+    const nowMs = Date.now();
+    const isAdminUser =
+      user.role === 'work:manager' ||
+      user.role === 'work:branch_admin' ||
+      user.role === 'work:admin' ||
+      user.role === 'work:owner';
+    return (workspace?.storeItems ?? [])
+      .filter((item) => {
+        if (item.archived || !item.active || item.stock <= 0) return false;
+        if (item.expiresAt) {
+          const parsed = Date.parse(
+            /^\d{4}-\d{2}-\d{2}$/.test(item.expiresAt.trim())
+              ? `${item.expiresAt.trim()}T23:59:59.999Z`
+              : item.expiresAt.trim()
+          );
+          if (Number.isFinite(parsed) && nowMs > parsed) return false;
+        }
+        if (!isAdminUser) {
+          if (item.targetAudience === 'customers' && user.role !== 'work:customer') return false;
+          if (item.targetAudience === 'employees' && user.role !== 'work:employee') return false;
+          if (item.allowedStructureIds && item.allowedStructureIds.length > 0) {
+            if (!user.structureId || !item.allowedStructureIds.includes(user.structureId)) {
+              return false;
+            }
+          }
+          if (item.allowedUserIds && item.allowedUserIds.length > 0) {
+            if (!item.allowedUserIds.includes(user.id)) return false;
+          }
+        }
+        return true;
+      })
+      .sort((a, b) => {
+        const aFeat = a.featured ? 0 : 1;
+        const bFeat = b.featured ? 0 : 1;
+        if (aFeat !== bFeat) return aFeat - bFeat;
+        return a.coinCost - b.coinCost;
+      })
+      .slice(0, 4);
+  }, [user.id, user.role, user.structureId, workspace?.storeItems]);
+
   const quickActions = [
     {
       id: 'focus' as PlatformSection,
@@ -161,17 +204,19 @@ export function HomeDashboardView({
         ? t.ui.homeDashboard.resumeFocusCta
         : isHe
         ? 'התחל מיקוד'
+        : locale === 'ka'
+        ? 'ფოკუსის დაწყება'
         : 'Start Focus',
       icon: Play,
     },
     {
       id: 'activity' as PlatformSection,
-      label: isHe ? 'משימות' : 'Tasks',
+      label: isHe ? 'משימות' : locale === 'ka' ? 'დავალებები' : 'Tasks',
       icon: CheckSquare,
     },
     {
       id: 'rewards' as PlatformSection,
-      label: isHe ? 'הטבות' : 'Perks',
+      label: isHe ? 'הטבות ותמריצים' : locale === 'ka' ? 'ბენეფიტები' : 'Benefits',
       icon: ShoppingBag,
     },
     {
@@ -235,6 +280,9 @@ export function HomeDashboardView({
               <p className="mt-1.5 font-mono text-xs font-semibold tabular-nums text-[#090909]/80">
                 {ext.dashboard.lifetimeLabel}: {user.lifetimeCoinsEarned.toLocaleString()} ·{' '}
                 {ext.dashboard.levelPrefix} {user.level}
+              </p>
+              <p className="mt-1 text-[11px] font-medium leading-snug text-[#090909]/70">
+                {t.ui.homeDashboard.coinDemoNote}
               </p>
             </div>
 
@@ -505,6 +553,129 @@ export function HomeDashboardView({
         </div>
       </div>
 
+      {/* Featured Corporate Benefits & Available Incentives */}
+      {availableCorporateBenefits.length > 0 && (
+        <section className="mt-5 luxury-card rounded-2xl p-5 sm:p-6">
+          <div className="flex flex-col justify-between gap-2 sm:flex-row sm:items-end">
+            <div>
+              <p className="text-xs font-semibold text-[#8B6D1B] dark:text-[#FFE26A]">
+                {isHe
+                  ? 'מרכז הטבות ותמריצים ארגוני'
+                  : locale === 'ka'
+                  ? 'თანამშრომელთა ბენეფიტების ცენტრი'
+                  : 'Employee Benefits Center'}
+              </p>
+              <h2 className="font-display mt-0.5 text-lg font-bold text-slate-950 dark:text-[#FFFFFF]">
+                {isHe
+                  ? 'הטבות ותמריצים זמינים למימוש'
+                  : locale === 'ka'
+                  ? 'ხელმისაწვდომი კორპორაციული ბენეფიტები და წახალისებები'
+                  : 'Featured Corporate Benefits & Incentives'}
+              </h2>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigate('rewards')}
+              className="inline-flex shrink-0 items-center gap-1.5 text-xs font-semibold text-[#8B6D1B] hover:underline dark:text-[#FFE26A]"
+            >
+              <span>{ext.dashboard.viewStoreCta}</span>
+              <ArrowRight className="h-3.5 w-3.5 rtl:rotate-180" aria-hidden="true" />
+            </button>
+          </div>
+
+          <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            {availableCorporateBenefits.map((item) => {
+              const localItem = localizeRewardItem(item, locale);
+              const fundingInfo = localizeBenefitType(item.benefitType, locale);
+              const canAfford = user.coinsBalance >= item.coinCost;
+              const ownerApprovalPending =
+                (item.requiresApproval ||
+                  item.benefitType === 'employer_funded' ||
+                  item.category === 'Financial Incentives' ||
+                  item.category === 'Time & Flexibility') &&
+                item.employerApproved !== true;
+
+              return (
+                <article
+                  key={`home-benefit-${item.id}`}
+                  className="group flex flex-col overflow-hidden rounded-2xl border border-[#E2DED5] bg-[#F7F6F2]/60 transition-colors hover:border-[#F5C518]/50 dark:border-white/[0.08] dark:bg-[#0A0A0A]"
+                >
+                  <div className="relative aspect-[4/3] overflow-hidden bg-[#0F0F0F]">
+                    {localItem.imageUrl ? (
+                      <img
+                        src={localItem.imageUrl}
+                        alt={localItem.title}
+                        referrerPolicy="no-referrer"
+                        className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+                      />
+                    ) : (
+                      <div className="flex h-full w-full items-center justify-center text-[#FFE26A]">
+                        <ShoppingBag className="h-6 w-6 opacity-70" aria-hidden="true" />
+                      </div>
+                    )}
+                  </div>
+                  <div className="flex flex-1 flex-col justify-between p-3.5">
+                    <div>
+                      <p className="truncate text-[11px] font-semibold text-[#8B6D1B] dark:text-[#FFE26A]">
+                        {localItem.category}
+                        <span aria-hidden="true"> · </span>
+                        <span className="font-medium text-slate-500 dark:text-[#A3A3A3]">
+                          {fundingInfo}
+                        </span>
+                      </p>
+                      <h3 className="mt-1 line-clamp-1 text-sm font-bold text-slate-950 dark:text-[#FFFFFF]">
+                        {localItem.title}
+                      </h3>
+                      <p className="mt-0.5 line-clamp-2 text-xs leading-relaxed text-slate-600 dark:text-[#A3A3A3]">
+                        {localItem.description}
+                      </p>
+                      <p className="mt-1.5 text-[11px] text-slate-500 dark:text-[#A3A3A3]">
+                        {item.stock === null
+                          ? isHe
+                            ? 'זמינות שוטפת'
+                            : locale === 'ka'
+                            ? 'მიმდინარე ხელმისაწვდომობა'
+                            : 'Ongoing availability'
+                          : item.stock === 0
+                          ? ext.store.outOfStock
+                          : `${item.stock} ${ext.store.inStockSuffix}`}
+                      </p>
+                    </div>
+                    <div className="mt-3 flex items-center justify-between gap-2 border-t border-[#E2DED5] pt-2.5 dark:border-white/[0.08]">
+                      <span className="font-mono text-sm font-extrabold tabular-nums text-[#8B6D1B] dark:text-[#FFE26A]">
+                        {item.coinCost.toLocaleString()}{' '}
+                        <span className="font-sans text-[11px] font-medium text-slate-500 dark:text-[#A3A3A3]">
+                          {ext.store.coinsUnit}
+                        </span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => onNavigate('rewards')}
+                        className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                          ownerApprovalPending
+                            ? 'bg-slate-200/80 text-slate-600 dark:bg-white/[0.06] dark:text-[#A3A3A3]'
+                            : canAfford
+                            ? 'btn-gold-luxury'
+                            : 'border border-[#E2DED5] text-slate-700 hover:border-[#F5C518] dark:border-white/[0.12] dark:text-[#E5E5E5]'
+                        }`}
+                      >
+                        {ownerApprovalPending
+                          ? isHe
+                            ? 'בהמתנה לאישור'
+                            : locale === 'ka'
+                            ? 'მოლოდინშია'
+                            : 'Pending Approval'
+                          : ext.store.redeemNow}
+                      </button>
+                    </div>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
       {/* Private Self-Comparison + Active Challenges + Recent Redemptions */}
       <div className="mt-5 grid grid-cols-1 gap-5 lg:grid-cols-12">
         <section className="luxury-card rounded-2xl p-5 sm:p-6 lg:col-span-6">
@@ -763,21 +934,40 @@ export function HomeDashboardView({
               </p>
             ) : (
               <ul className="mt-3 divide-y divide-[#E2DED5] dark:divide-white/[0.08]">
-                {workspace.myRedemptions.slice(0, 3).map((order) => (
-                  <li key={order.id} className="flex items-center justify-between gap-3 py-2.5 text-xs">
-                    <div className="min-w-0">
-                      <p className="truncate font-semibold text-slate-950 dark:text-[#FFFFFF]">
-                        {localizeRewardTitle(order.rewardId, order.rewardTitle, locale)}
-                      </p>
-                      <p dir="ltr" className="font-mono text-[11px] text-slate-500 dark:text-[#A3A3A3]">
-                        {order.redemptionCode}
-                      </p>
-                    </div>
-                    <span className="shrink-0 font-medium text-[#8B6D1B] dark:text-[#FFE26A]">
-                      {localizeStatus(order.status, locale)}
-                    </span>
-                  </li>
-                ))}
+                {workspace.myRedemptions.slice(0, 3).map((order) => {
+                  const localOrder = localizeRedemption(order, locale);
+                  return (
+                    <li key={order.id} className="flex items-center justify-between gap-3 py-2.5 text-xs">
+                      <div className="flex min-w-0 items-center gap-3">
+                        <div className="aspect-[4/3] w-14 shrink-0 overflow-hidden rounded-lg border border-[#E2DED5] bg-[#0A0A0A] dark:border-white/[0.08]">
+                          {localOrder.rewardImageUrl ? (
+                            <img
+                              src={localOrder.rewardImageUrl}
+                              alt={localOrder.rewardTitle}
+                              referrerPolicy="no-referrer"
+                              className="h-full w-full object-cover"
+                            />
+                          ) : (
+                            <div className="flex h-full w-full items-center justify-center text-[#8B6D1B] dark:text-[#FFE26A]">
+                              <ShoppingBag className="h-4 w-4 opacity-70" aria-hidden="true" />
+                            </div>
+                          )}
+                        </div>
+                        <div className="min-w-0">
+                          <p className="truncate font-semibold text-slate-950 dark:text-[#FFFFFF]">
+                            {localOrder.rewardTitle}
+                          </p>
+                          <p dir="ltr" className="font-mono text-[11px] text-slate-500 dark:text-[#A3A3A3]">
+                            {order.redemptionCode}
+                          </p>
+                        </div>
+                      </div>
+                      <span className="shrink-0 font-medium text-[#8B6D1B] dark:text-[#FFE26A]">
+                        {localizeStatus(order.status, locale)}
+                      </span>
+                    </li>
+                  );
+                })}
               </ul>
             )}
           </section>

@@ -16,6 +16,7 @@ import {
   Plus,
   RotateCcw,
   Search,
+  ShieldCheck,
   Sparkles,
   Square,
   Star,
@@ -32,6 +33,7 @@ import {
   formatLocaleDate,
   formatLocaleDateTime,
   localizeAuditLog,
+  localizeBenefitType,
   localizeCategory,
   localizeProviderType,
   localizeRedemption,
@@ -40,43 +42,47 @@ import {
   localizeStructureName,
 } from '../../i18n/entityLocalizer';
 import { useI18n } from '../../i18n/I18nContext';
-import type { RewardProviderType, RewardStoreItemRecord } from '../../server/types';
+import {
+  DEFAULT_ENTERPRISE_BENEFIT_CATEGORIES,
+  OWNER_APPROVAL_REQUIRED_CATEGORIES,
+  type BenefitFundingType,
+  type RewardProviderType,
+  type RewardStoreItemRecord,
+} from '../../server/types';
+import { CORPORATE_REWARD_IMAGES } from '../../shared/rewardMedia';
 
 export const STORE_CATEGORY_KEYS = [
+  'Financial Incentives',
+  'Food & Dining',
+  'Time & Flexibility',
+  'Wellness & Lifestyle',
+  'Technology & Equipment',
+  'Professional Development',
+  'Premium Experiences',
+  'Recognition & Team Benefits',
   'Products',
   'Services',
   'Discounts',
   'Vouchers',
   'Audio & Earbuds',
   'Technology',
-  'Tech Accessories',
-  'Hardware',
   'Food & Restaurants',
   'Cafe & Dining',
-  'Restaurants & Dining',
-  'Sports & Football',
-  'Sports & Leisure',
-  'Cinema & Entertainment',
-  'Gaming & Digital',
-  'Experiences & Activities',
   'Wellness',
   'Gift Cards',
-  'Shopping Vouchers',
   'Workspace',
 ] as const;
 
 const PRESET_GALLERY_IMAGES = [
-  { id: 'earbuds', src: '/src/assets/images/store_wireless_earbuds_1795650202694.jpg', cat: 'Audio & Earbuds' },
-  { id: 'headphones', src: '/src/assets/images/store_headphones_focus_1795647459467.jpg', cat: 'Technology' },
-  { id: 'voucher', src: '/src/assets/images/store_giftcard_voucher_1795648944788.jpg', cat: 'Vouchers' },
-  { id: 'cafe', src: '/src/assets/images/store_espresso_voucher_1795647459822.jpg', cat: 'Cafe & Dining' },
-  { id: 'dining', src: '/src/assets/images/store_restaurant_voucher_1795650203680.jpg', cat: 'Food & Restaurants' },
-  { id: 'cinema', src: '/src/assets/images/store_cinema_experience_1795648946121.jpg', cat: 'Cinema & Entertainment' },
-  { id: 'gaming', src: '/src/assets/images/store_gaming_gear_1795648946158.jpg', cat: 'Gaming & Digital' },
-  { id: 'football', src: '/src/assets/images/store_football_experience_1795650203575.jpg', cat: 'Sports & Football' },
-  { id: 'stationery', src: '/src/assets/images/store_stationery_kit_1795647459794.jpg', cat: 'Products' },
-  { id: 'lamp', src: '/src/assets/images/store_ergonomic_lamp_1795647461038.jpg', cat: 'Workspace' },
-  { id: 'wellness', src: '/src/assets/images/store_wellness_kit_1795647460616.jpg', cat: 'Services' },
+  { id: 'gift_cards', src: CORPORATE_REWARD_IMAGES.giftCards, cat: 'Recognition & Team Benefits' },
+  { id: 'financial', src: CORPORATE_REWARD_IMAGES.financialIncentives, cat: 'Financial Incentives' },
+  { id: 'tech_audio', src: CORPORATE_REWARD_IMAGES.technologyAudioWatch, cat: 'Technology & Equipment' },
+  { id: 'tech_workspace', src: CORPORATE_REWARD_IMAGES.technologyTabletWorkspace, cat: 'Technology & Equipment' },
+  { id: 'dining', src: CORPORATE_REWARD_IMAGES.fineDining, cat: 'Food & Dining' },
+  { id: 'travel_exp', src: CORPORATE_REWARD_IMAGES.travelExperiences, cat: 'Premium Experiences' },
+  { id: 'wellness', src: CORPORATE_REWARD_IMAGES.wellnessSpaFitness, cat: 'Wellness & Lifestyle' },
+  { id: 'prof_dev', src: CORPORATE_REWARD_IMAGES.professionalDevelopment, cat: 'Professional Development' },
+  { id: 'time_flex', src: CORPORATE_REWARD_IMAGES.timeFlexibility, cat: 'Time & Flexibility' },
 ] as const;
 
 const QUICK_PRICE_PRESETS = [100, 500, 1500, 5000] as const;
@@ -153,12 +159,27 @@ export function StoreManagementCenter() {
     busy,
     createStoreItem,
     updateStoreItem,
+    setBenefitOwnerApproval,
+    createRewardCategory,
+    updateRewardCategory,
+    deleteRewardCategory,
     replaceStoreItem,
     bulkUpdateStoreItems,
     deleteStoreItem,
   } = useFocusApp();
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const isBusinessOwner =
+    workspace?.currentUser.role === 'work:owner' ||
+    workspace?.currentUser.role === 'school:admin';
+
+  // Category Manager state
+  const [categoryPanelOpen, setCategoryPanelOpen] = useState(false);
+  const [newCatName, setNewCatName] = useState('');
+  const [newCatDesc, setNewCatDesc] = useState('');
+  const [newCatFunding, setNewCatFunding] =
+    useState<BenefitFundingType>('non_monetary_privilege');
+  const [newCatApproval, setNewCatApproval] = useState(false);
 
   // Filters & Selection
   const [searchQuery, setSearchQuery] = useState('');
@@ -177,7 +198,7 @@ export function StoreManagementCenter() {
   const [modalMode, setModalMode] = useState<ModalMode | null>(null);
   const [formTitle, setFormTitle] = useState('');
   const [formDesc, setFormDesc] = useState('');
-  const [formCategory, setFormCategory] = useState('Products');
+  const [formCategory, setFormCategory] = useState('Food & Dining');
   const [customCategory, setCustomCategory] = useState('');
   const [formCost, setFormCost] = useState('500');
   const [formStock, setFormStock] = useState('15');
@@ -185,6 +206,11 @@ export function StoreManagementCenter() {
   const [formAudience, setFormAudience] =
     useState<RewardStoreItemRecord['targetAudience']>('all');
   const [formStructures, setFormStructures] = useState<string[]>([]);
+  const [formAllowedUsers, setFormAllowedUsers] = useState<string[]>([]);
+  const [formBenefitType, setFormBenefitType] =
+    useState<BenefitFundingType>('non_monetary_privilege');
+  const [formRequiresApproval, setFormRequiresApproval] = useState(false);
+  const [formRecordedCostUsd, setFormRecordedCostUsd] = useState('');
   const [formProvider, setFormProvider] = useState<RewardProviderType>('organization');
   const [formExclusive, setFormExclusive] = useState(false);
   const [formFeatured, setFormFeatured] = useState(false);
@@ -203,25 +229,18 @@ export function StoreManagementCenter() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [modalMode]);
 
+  const orgCategories = useMemo(
+    () =>
+      [...(workspace?.rewardCategories ?? [])].sort((a, b) => a.sortOrder - b.sortOrder),
+    [workspace?.rewardCategories]
+  );
+
   const defaultCategoriesForDomain = useMemo(() => {
-    const base = [
-      'Products',
-      'Services',
-      'Discounts',
-      'Vouchers',
-      'Cafe & Dining',
-      'Food & Restaurants',
-      'Gift Cards',
-      'Audio & Earbuds',
-      'Technology',
-      'Workspace',
-      'Wellness',
-      'Cinema & Entertainment',
-      'Sports & Leisure',
-    ];
+    const configured = orgCategories.filter((c) => c.active).map((c) => c.name);
+    const defaults = DEFAULT_ENTERPRISE_BENEFIT_CATEGORIES.map((c) => c.name);
     const existingCats = (workspace?.storeItems ?? []).map((i) => i.category);
-    return Array.from(new Set([...base, ...existingCats, ...STORE_CATEGORY_KEYS]));
-  }, [workspace?.storeItems]);
+    return Array.from(new Set([...configured, ...defaults, ...existingCats]));
+  }, [orgCategories, workspace?.storeItems]);
 
   const redemptionCountMap = useMemo(() => {
     const counts: Record<string, number> = {};
@@ -331,6 +350,12 @@ export function StoreManagementCenter() {
       setFormImageUrl(cloneFrom.imageUrl);
       setFormAudience(cloneFrom.targetAudience);
       setFormStructures(cloneFrom.allowedStructureIds ?? []);
+      setFormAllowedUsers(cloneFrom.allowedUserIds ?? []);
+      setFormBenefitType(cloneFrom.benefitType ?? 'non_monetary_privilege');
+      setFormRequiresApproval(Boolean(cloneFrom.requiresApproval));
+      setFormRecordedCostUsd(
+        typeof cloneFrom.recordedCostUsd === 'number' ? String(cloneFrom.recordedCostUsd) : ''
+      );
       setFormProvider(cloneFrom.providerType ?? 'organization');
       setFormExclusive(Boolean(cloneFrom.exclusive));
       setFormFeatured(Boolean(cloneFrom.featured));
@@ -339,7 +364,7 @@ export function StoreManagementCenter() {
       setFormAvailableFrom(cloneFrom.availableFrom ?? '');
       setFormPerUserLimit(cloneFrom.perUserLimit ? String(cloneFrom.perUserLimit) : '');
     } else {
-      const defaultCat = 'Products';
+      const defaultCat = 'Food & Dining';
       setFormTitle('');
       setFormDesc('');
       setFormCategory(defaultCat);
@@ -351,6 +376,10 @@ export function StoreManagementCenter() {
       );
       setFormAudience('all');
       setFormStructures([]);
+      setFormAllowedUsers([]);
+      setFormBenefitType('third_party_voucher');
+      setFormRequiresApproval(false);
+      setFormRecordedCostUsd('');
       setFormProvider('organization');
       setFormExclusive(false);
       setFormFeatured(false);
@@ -374,6 +403,12 @@ export function StoreManagementCenter() {
     setFormImageUrl(item.imageUrl);
     setFormAudience(item.targetAudience);
     setFormStructures(item.allowedStructureIds ?? []);
+    setFormAllowedUsers(item.allowedUserIds ?? []);
+    setFormBenefitType(item.benefitType ?? 'non_monetary_privilege');
+    setFormRequiresApproval(Boolean(item.requiresApproval));
+    setFormRecordedCostUsd(
+      typeof item.recordedCostUsd === 'number' ? String(item.recordedCostUsd) : ''
+    );
     setFormProvider(item.providerType ?? 'organization');
     setFormExclusive(Boolean(item.exclusive));
     setFormFeatured(Boolean(item.featured));
@@ -395,6 +430,12 @@ export function StoreManagementCenter() {
     setFormImageUrl(item.imageUrl);
     setFormAudience(item.targetAudience);
     setFormStructures(item.allowedStructureIds ?? []);
+    setFormAllowedUsers(item.allowedUserIds ?? []);
+    setFormBenefitType(item.benefitType ?? 'non_monetary_privilege');
+    setFormRequiresApproval(Boolean(item.requiresApproval));
+    setFormRecordedCostUsd(
+      typeof item.recordedCostUsd === 'number' ? String(item.recordedCostUsd) : ''
+    );
     setFormProvider(item.providerType ?? 'organization');
     setFormExclusive(Boolean(item.exclusive));
     setFormFeatured(Boolean(item.featured));
@@ -429,6 +470,29 @@ export function StoreManagementCenter() {
     );
   };
 
+  const toggleUserSelection = (id: string) => {
+    setFormAllowedUsers((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+  };
+
+  const handleCreateCategory = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newCatName.trim()) return;
+    const ok = await createRewardCategory({
+      name: newCatName.trim(),
+      description: newCatDesc.trim() || undefined,
+      defaultFundingType: newCatFunding,
+      requiresOwnerApproval: newCatApproval || newCatFunding === 'employer_funded',
+    });
+    if (ok) {
+      setNewCatName('');
+      setNewCatDesc('');
+      setNewCatFunding('non_monetary_privilege');
+      setNewCatApproval(false);
+    }
+  };
+
   const toggleCardSelection = (id: string) => {
     setSelectedIds((prev) =>
       prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
@@ -458,6 +522,13 @@ export function StoreManagementCenter() {
     const parsedLimit = formPerUserLimit.trim()
       ? Math.max(1, Math.min(100, Math.round(Number(formPerUserLimit) || 1)))
       : undefined;
+    const parsedRecordedCost = formRecordedCostUsd.trim()
+      ? Math.max(0, Number(formRecordedCostUsd))
+      : null;
+    const mandatoryApproval =
+      formBenefitType === 'employer_funded' ||
+      OWNER_APPROVAL_REQUIRED_CATEGORIES.has(resolvedCategory);
+    const effectiveRequiresApproval = formRequiresApproval || mandatoryApproval;
 
     if (modalMode.type === 'create') {
       const ok = await createStoreItem({
@@ -469,6 +540,14 @@ export function StoreManagementCenter() {
         imageUrl: formImageUrl.trim(),
         targetAudience: formAudience,
         allowedStructureIds: formStructures,
+        allowedUserIds: formAllowedUsers,
+        benefitType: formBenefitType,
+        requiresApproval: effectiveRequiresApproval,
+        employerApproved: isBusinessOwner ? true : !effectiveRequiresApproval,
+        recordedCostUsd:
+          parsedRecordedCost !== null && Number.isFinite(parsedRecordedCost)
+            ? parsedRecordedCost
+            : null,
         providerType: formProvider,
         fulfillmentType: formProvider === 'organization' ? 'live' : 'preview',
         exclusive: formExclusive,
@@ -492,6 +571,13 @@ export function StoreManagementCenter() {
         imageUrl: formImageUrl.trim(),
         targetAudience: formAudience,
         allowedStructureIds: formStructures,
+        allowedUserIds: formAllowedUsers,
+        benefitType: formBenefitType,
+        requiresApproval: effectiveRequiresApproval,
+        recordedCostUsd:
+          parsedRecordedCost !== null && Number.isFinite(parsedRecordedCost)
+            ? parsedRecordedCost
+            : null,
         providerType: formProvider,
         fulfillmentType: formProvider === 'organization' ? 'live' : 'preview',
         exclusive: formExclusive,
@@ -542,15 +628,178 @@ export function StoreManagementCenter() {
             {mgr.centerSubheading}
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => openCreateModal()}
-          className="btn-gold-luxury inline-flex min-h-[42px] shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-xl px-4 py-2 text-xs"
-        >
-          <Plus className="h-4 w-4" aria-hidden="true" />
-          <span>{mgr.openAddBtn}</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setCategoryPanelOpen((v) => !v)}
+            className="inline-flex min-h-[42px] shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-[#E2DED5] px-3.5 py-2 text-xs font-semibold text-slate-800 hover:border-[#F5C518] dark:border-white/[0.12] dark:text-[#FFFFFF]"
+          >
+            <Layers className="h-4 w-4 text-[#8B6D1B] dark:text-[#FFE26A]" aria-hidden="true" />
+            <span>
+              {locale === 'he'
+                ? 'ניהול קטגוריות הטבות'
+                : locale === 'ka'
+                ? 'ბენეფიტების კატეგორიები'
+                : 'Benefit Categories'}
+              {' '}({orgCategories.length})
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => openCreateModal()}
+            className="btn-gold-luxury inline-flex min-h-[42px] shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-xl px-4 py-2 text-xs"
+          >
+            <Plus className="h-4 w-4" aria-hidden="true" />
+            <span>{mgr.openAddBtn}</span>
+          </button>
+        </div>
       </div>
+
+      {/* Collapsible Corporate Benefit Categories Manager */}
+      {categoryPanelOpen && (
+        <section className="luxury-card rounded-2xl p-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="font-display text-sm font-bold text-slate-950 dark:text-[#FFFFFF]">
+                {locale === 'he'
+                  ? 'קטגוריות הטבות ותמריצים ארגוניות'
+                  : locale === 'ka'
+                  ? 'კორპორაციული ბენეფიტების კატეგორიები'
+                  : 'Corporate Benefit Categories'}
+              </h3>
+              <p className="mt-0.5 text-xs text-slate-500 dark:text-[#A3A3A3]">
+                {locale === 'he'
+                  ? 'התאם את 8 קטגוריות ברירת המחדל או הוסף קטגוריות ייעודיות לארגון שלך.'
+                  : locale === 'ka'
+                  ? 'მართეთ სტანდარტული 8 კატეგორია ან დაამატეთ თქვენი ორგანიზაციის კატეგორიები.'
+                  : 'Configure the 8 enterprise benefit categories or create custom categories for your organization.'}
+              </p>
+            </div>
+          </div>
+
+          <div className="mt-4 grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+            {orgCategories.map((cat) => {
+              const defaultTemplate = DEFAULT_ENTERPRISE_BENEFIT_CATEGORIES.find(
+                (t) => t.name === cat.name || t.slug === cat.slug
+              );
+              const effectiveFunding =
+                cat.defaultFundingType ??
+                defaultTemplate?.defaultBenefitType ??
+                'non_monetary_privilege';
+              const effectiveRequiresOwner =
+                cat.requiresOwnerApproval ??
+                defaultTemplate?.requiresOwnerApprovalByDefault ??
+                OWNER_APPROVAL_REQUIRED_CATEGORIES.has(cat.name);
+              return (
+                <div
+                  key={cat.id}
+                  className="flex flex-col justify-between rounded-xl border border-[#E2DED5] bg-[#F7F6F2]/70 p-3 dark:border-white/[0.08] dark:bg-[#0A0A0A]"
+                >
+                  <div>
+                    <div className="flex items-start justify-between gap-2">
+                      <p className="text-xs font-bold text-slate-950 dark:text-[#FFFFFF]">
+                        {localizeCategory(cat.name, locale)}
+                      </p>
+                      <span className="shrink-0 text-[10px] font-semibold text-[#8B6D1B] dark:text-[#FFE26A]">
+                        {cat.active ? mgr.statusActive : mgr.statusHidden}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-[11px] text-slate-500 dark:text-[#A3A3A3]">
+                      {localizeBenefitType(effectiveFunding, locale)}
+                      {effectiveRequiresOwner
+                        ? locale === 'he'
+                          ? ' · דורש אישור בעל עסק'
+                          : locale === 'ka'
+                          ? ' · საჭიროებს მფლობელის დამტკიცებას'
+                          : ' · Owner Approval Required'
+                        : ''}
+                    </p>
+                  </div>
+                <div className="mt-2.5 flex items-center justify-end gap-1.5 border-t border-[#E2DED5] pt-2 dark:border-white/[0.06]">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void updateRewardCategory(cat.id, { active: !cat.active })}
+                    className="rounded-lg border border-[#E2DED5] px-2 py-1 text-[11px] font-semibold text-slate-700 hover:border-[#F5C518] dark:border-white/[0.1] dark:text-[#A3A3A3]"
+                  >
+                    {cat.active ? ext.admin.hideBtn : ext.admin.showBtn}
+                  </button>
+                  {!cat.isDefault && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void deleteRewardCategory(cat.id)}
+                      className="rounded-lg border border-rose-200 px-2 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-50 dark:border-rose-900/60 dark:text-rose-300"
+                    >
+                      {ext.admin.deleteBtn}
+                    </button>
+                  )}
+                </div>
+                </div>
+              );
+            })}
+          </div>
+
+          <form
+            onSubmit={handleCreateCategory}
+            className="mt-4 grid grid-cols-1 gap-2.5 border-t border-[#E2DED5] pt-4 dark:border-white/[0.08] sm:grid-cols-12"
+          >
+            <input
+              type="text"
+              required
+              minLength={2}
+              value={newCatName}
+              onChange={(e) => setNewCatName(e.target.value)}
+              placeholder={
+                locale === 'he'
+                  ? 'שם קטגוריה חדשה (לדוגמה: מענקי חנייה)'
+                  : locale === 'ka'
+                  ? 'ახალი კატეგორიის სახელი'
+                  : 'New category name (e.g. Commuter & Parking)'
+              }
+              className="min-h-[38px] rounded-xl border border-[#E2DED5] bg-[#F7F6F2] px-3 text-xs text-slate-950 outline-none focus:border-[#F5C518] dark:border-white/[0.1] dark:bg-[#0A0A0A] dark:text-[#FFFFFF] sm:col-span-4"
+            />
+            <select
+              value={newCatFunding}
+              onChange={(e) => setNewCatFunding(e.target.value as BenefitFundingType)}
+              className="min-h-[38px] rounded-xl border border-[#E2DED5] bg-[#F7F6F2] px-3 text-xs font-semibold text-slate-900 outline-none focus:border-[#F5C518] dark:border-white/[0.1] dark:bg-[#0A0A0A] dark:text-[#FFFFFF] sm:col-span-3"
+            >
+              <option value="employer_funded">
+                {localizeBenefitType('employer_funded', locale)}
+              </option>
+              <option value="third_party_voucher">
+                {localizeBenefitType('third_party_voucher', locale)}
+              </option>
+              <option value="non_monetary_privilege">
+                {localizeBenefitType('non_monetary_privilege', locale)}
+              </option>
+            </select>
+            <label className="flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-[#A3A3A3] sm:col-span-3">
+              <input
+                type="checkbox"
+                checked={newCatApproval || newCatFunding === 'employer_funded'}
+                disabled={newCatFunding === 'employer_funded'}
+                onChange={(e) => setNewCatApproval(e.target.checked)}
+                className="h-4 w-4 accent-[#F5C518]"
+              />
+              <span>
+                {locale === 'he'
+                  ? 'אישור בעל עסק'
+                  : locale === 'ka'
+                  ? 'მფლობელის დამტკიცება'
+                  : 'Owner approval'}
+              </span>
+            </label>
+            <button
+              type="submit"
+              disabled={busy || newCatName.trim().length < 2}
+              className="btn-gold-luxury min-h-[38px] rounded-xl px-4 text-xs sm:col-span-2 disabled:opacity-50"
+            >
+              {locale === 'he' ? 'הוסף קטגוריה' : locale === 'ka' ? 'დამატება' : 'Add Category'}
+            </button>
+          </form>
+        </section>
+      )}
 
       {/* KPI Metrics Row */}
       <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-4">
@@ -891,6 +1140,34 @@ export function StoreManagementCenter() {
                             .join(', ')}
                         </span>
                       )}
+                      <span>· {localizeBenefitType(item.benefitType, locale)}</span>
+                      {typeof item.recordedCostUsd === 'number' && item.recordedCostUsd > 0 && (
+                        <span className="font-mono font-semibold text-slate-700 dark:text-[#E8D59A]">
+                          · ${item.recordedCostUsd.toFixed(2)}
+                        </span>
+                      )}
+                      {item.requiresApproval && (
+                        <span
+                          className={`inline-flex items-center gap-1 font-semibold ${
+                            item.employerApproved
+                              ? 'text-emerald-700 dark:text-emerald-400'
+                              : 'text-amber-700 dark:text-[#F5C518]'
+                          }`}
+                        >
+                          <ShieldCheck className="h-3 w-3" aria-hidden="true" />
+                          {item.employerApproved
+                            ? locale === 'he'
+                              ? 'אושר ע"י בעל העסק'
+                              : locale === 'ka'
+                              ? 'დამტკიცებულია მფლობელის მიერ'
+                              : 'Owner Approved'
+                            : locale === 'he'
+                            ? 'ממתין לאישור בעל העסק'
+                            : locale === 'ka'
+                            ? 'ელოდება მფლობელის დამტკიცებას'
+                            : 'Awaiting Owner Approval'}
+                        </span>
+                      )}
                       <span>· {provider.badge}</span>
                       {item.availableFrom && (
                         <span>
@@ -908,6 +1185,33 @@ export function StoreManagementCenter() {
 
                 {/* Actions Footer */}
                 <div className="flex flex-wrap items-center justify-end gap-1.5 border-t border-[#E2DED5] pt-2.5 dark:border-white/[0.08]">
+                  {isBusinessOwner && item.requiresApproval && !item.archived && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void setBenefitOwnerApproval(item.id, !item.employerApproved)}
+                      className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-semibold transition-colors ${
+                        item.employerApproved
+                          ? 'border border-amber-300/60 bg-amber-50 text-amber-800 hover:bg-amber-100 dark:border-[#F5C518]/30 dark:bg-[#F5C518]/10 dark:text-[#FFE26A]'
+                          : 'btn-gold-luxury'
+                      }`}
+                    >
+                      <ShieldCheck className="h-3 w-3" aria-hidden="true" />
+                      <span>
+                        {item.employerApproved
+                          ? locale === 'he'
+                            ? 'בטל אישור בעל עסק'
+                            : locale === 'ka'
+                            ? 'დამტკიცების გაუქმება'
+                            : 'Revoke Approval'
+                          : locale === 'he'
+                          ? 'אשר הטבה כבעל עסק'
+                          : locale === 'ka'
+                          ? 'დამტკიცება (მფლობელი)'
+                          : 'Approve as Owner'}
+                      </span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     disabled={busy}
@@ -1077,17 +1381,33 @@ export function StoreManagementCenter() {
                 const localOrd = localizeRedemption(ord, locale);
                 return (
                   <li key={ord.id} className="flex items-center justify-between gap-3 py-2.5">
-                    <div className="min-w-0">
-                      <p className="truncate text-xs font-bold text-slate-900 dark:text-[#FFFFFF]">
-                        {localOrd.rewardTitle}
-                      </p>
-                      <p className="mt-0.5 text-[11px] text-slate-500 dark:text-[#A3A3A3]">
-                        {ord.userName} ·{' '}
-                        <span dir="ltr" className="font-mono">
-                          {ord.redemptionCode}
-                        </span>{' '}
-                        · {localizeStatus(ord.status, locale)}
-                      </p>
+                    <div className="flex min-w-0 items-center gap-3">
+                      <div className="aspect-[4/3] w-14 shrink-0 overflow-hidden rounded-lg border border-[#E2DED5] bg-[#0A0A0A] dark:border-white/[0.08]">
+                        {localOrd.rewardImageUrl ? (
+                          <img
+                            src={localOrd.rewardImageUrl}
+                            alt={localOrd.rewardTitle}
+                            referrerPolicy="no-referrer"
+                            className="h-full w-full object-cover"
+                          />
+                        ) : (
+                          <div className="flex h-full w-full items-center justify-center text-[#8B6D1B] dark:text-[#FFE26A]">
+                            <Tag className="h-4 w-4 opacity-70" aria-hidden="true" />
+                          </div>
+                        )}
+                      </div>
+                      <div className="min-w-0">
+                        <p className="truncate text-xs font-bold text-slate-900 dark:text-[#FFFFFF]">
+                          {localOrd.rewardTitle}
+                        </p>
+                        <p className="mt-0.5 text-[11px] text-slate-500 dark:text-[#A3A3A3]">
+                          {ord.userName} ·{' '}
+                          <span dir="ltr" className="font-mono">
+                            {ord.redemptionCode}
+                          </span>{' '}
+                          · {localizeStatus(ord.status, locale)}
+                        </p>
+                      </div>
                     </div>
                     <span className="shrink-0 font-mono text-xs font-bold tabular-nums text-[#8B6D1B] dark:text-[#FFE26A]">
                       -{ord.coinCost}
@@ -1377,6 +1697,64 @@ export function StoreManagementCenter() {
                 </div>
               )}
 
+              {/* Funding Type + Optional Recorded Employer Cost (USD) */}
+              {modalMode.type !== 'replace' && (
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 dark:text-[#A3A3A3]">
+                      {locale === 'he'
+                        ? 'סוג מימון ההטבה'
+                        : locale === 'ka'
+                        ? 'დაფინანსების ტიპი'
+                        : 'Benefit Funding Classification'}
+                    </label>
+                    <select
+                      value={formBenefitType}
+                      onChange={(e) => {
+                        const next = e.target.value as BenefitFundingType;
+                        setFormBenefitType(next);
+                        if (next === 'employer_funded') setFormRequiresApproval(true);
+                      }}
+                      className="mt-1 min-h-[40px] w-full rounded-xl border border-[#E2DED5] bg-[#F7F6F2] px-3 text-xs font-semibold text-slate-900 outline-none focus:border-[#F5C518] dark:border-white/[0.1] dark:bg-[#0A0A0A] dark:text-[#FFFFFF]"
+                    >
+                      <option value="employer_funded">
+                        {localizeBenefitType('employer_funded', locale)}
+                      </option>
+                      <option value="third_party_voucher">
+                        {localizeBenefitType('third_party_voucher', locale)}
+                      </option>
+                      <option value="non_monetary_privilege">
+                        {localizeBenefitType('non_monetary_privilege', locale)}
+                      </option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 dark:text-[#A3A3A3]">
+                      {locale === 'he'
+                        ? 'עלות מעסיק מתועדת (USD, אופציונלי)'
+                        : locale === 'ka'
+                        ? 'დამსაქმებლის რეალური ხარჯი (USD, არასავალდებულო)'
+                        : 'Recorded Employer Cost (USD, optional)'}
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      step="0.01"
+                      value={formRecordedCostUsd}
+                      onChange={(e) => setFormRecordedCostUsd(e.target.value)}
+                      placeholder={
+                        locale === 'he'
+                          ? 'השאר ריק עבור הטבה ללא עלות כספית'
+                          : locale === 'ka'
+                          ? 'დატოვეთ ცარიელი არაფინანსური ბენეფიტისთვის'
+                          : 'Leave blank for non-monetary privilege'
+                      }
+                      className="mt-1 min-h-[40px] w-full rounded-xl border border-[#E2DED5] bg-[#F7F6F2] px-3 font-mono text-xs tabular-nums text-slate-950 outline-none focus:border-[#F5C518] dark:border-white/[0.1] dark:bg-[#0A0A0A] dark:text-[#FFFFFF]"
+                    />
+                  </div>
+                </div>
+              )}
+
               {/* Audience + Provider */}
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
@@ -1445,6 +1823,44 @@ export function StoreManagementCenter() {
                 </div>
               )}
 
+              {/* Employee-Level Eligibility Scoping (Optional) */}
+              {modalMode.type !== 'replace' && workspace.adminUsers.length > 0 && (
+                <div className="rounded-xl border border-[#E2DED5] bg-[#F7F6F2] p-3 dark:border-white/[0.08] dark:bg-[#0A0A0A]">
+                  <p className="text-xs font-semibold text-slate-700 dark:text-[#FFFFFF]">
+                    {locale === 'he'
+                      ? 'הגבלת זכאות לעובדים מסוימים (אופציונלי — ריק = פתוח לכולם)'
+                      : locale === 'ka'
+                      ? 'თანამშრომელთა ინდივიდუალური წვდომა (არასავალდებულო — ცარიელი = ყველასთვის)'
+                      : 'Restrict Eligibility to Specific Employees (optional — leave unchecked for all)'}
+                  </p>
+                  <div className="mt-2 flex max-h-28 flex-wrap gap-1.5 overflow-y-auto">
+                    {workspace.adminUsers
+                      .filter((u) => u.status === 'active')
+                      .map((emp) => {
+                        const checked = formAllowedUsers.includes(emp.id);
+                        return (
+                          <label
+                            key={emp.id}
+                            className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors ${
+                              checked
+                                ? 'border-[#F5C518] bg-[#D4AF37]/10 text-[#8B6D1B] dark:border-[#F5C518]/50 dark:bg-[#F5C518]/15 dark:text-[#FFE26A]'
+                                : 'border-[#E2DED5] bg-white text-slate-700 dark:border-white/[0.08] dark:bg-[#121212] dark:text-[#A3A3A3]'
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleUserSelection(emp.id)}
+                              className="h-3 w-3 accent-[#F5C518]"
+                            />
+                            <span>{emp.displayName}</span>
+                          </label>
+                        );
+                      })}
+                  </div>
+                </div>
+              )}
+
               {/* Terms + Exclusive + Featured */}
               <div>
                 <label className="block text-xs font-semibold text-slate-600 dark:text-[#A3A3A3]">
@@ -1481,6 +1897,32 @@ export function StoreManagementCenter() {
                     {ext.store.filterFeatured}
                   </span>
                 </label>
+                {modalMode.type !== 'replace' && (
+                  <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-[#A3A3A3]">
+                    <input
+                      type="checkbox"
+                      checked={
+                        formRequiresApproval ||
+                        formBenefitType === 'employer_funded' ||
+                        OWNER_APPROVAL_REQUIRED_CATEGORIES.has(customCategory.trim() || formCategory)
+                      }
+                      disabled={
+                        formBenefitType === 'employer_funded' ||
+                        OWNER_APPROVAL_REQUIRED_CATEGORIES.has(customCategory.trim() || formCategory)
+                      }
+                      onChange={(e) => setFormRequiresApproval(e.target.checked)}
+                      className="h-4 w-4 accent-[#F5C518]"
+                    />
+                    <span className="inline-flex items-center gap-1">
+                      <ShieldCheck className="h-3.5 w-3.5 text-[#F5C518]" />
+                      {locale === 'he'
+                        ? 'דרוש אישור בעל עסק לפני מימוש'
+                        : locale === 'ka'
+                        ? 'საჭიროებს ბიზნესის მფლობელის დამტკიცებას'
+                        : 'Require Business Owner approval before claims'}
+                    </span>
+                  </label>
+                )}
               </div>
             </div>
 

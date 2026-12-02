@@ -1,13 +1,20 @@
 import React, { useEffect, useState } from 'react';
+import QRCode from 'qrcode';
 import {
   Bell,
   Building2,
   CheckCircle2,
   Coins,
+  Copy,
   Globe,
+  KeyRound,
   Lock,
   LogOut,
+  MailCheck,
   Moon,
+  QrCode,
+  ShieldCheck,
+  ShieldOff,
   Smartphone,
   Sun,
   UserCheck,
@@ -47,6 +54,12 @@ export function ProfileView({
     updatePreferences,
     openAuthModal,
     signOut,
+    signOutAllDevices,
+    beginMfaSetup,
+    confirmMfaSetup,
+    disableMfa,
+    requestEmailVerification,
+    verifyEmailToken,
   } = useFocusApp();
 
   const user = workspace?.currentUser;
@@ -59,6 +72,24 @@ export function ProfileView({
     String(user?.preferences.weeklyGoalMinutes ?? 300)
   );
   const [savedFlag, setSavedFlag] = useState(false);
+
+  // Account Security state: MFA (TOTP + local QR) & Email Verification
+  const [mfaSetupData, setMfaSetupData] = useState<{
+    secret: string;
+    otpauthUri: string;
+    issuer: string;
+    qrDataUrl: string;
+  } | null>(null);
+  const [mfaConfirmCode, setMfaConfirmCode] = useState('');
+  const [mfaBackupCodes, setMfaBackupCodes] = useState<string[] | null>(null);
+  const [mfaDisableOpen, setMfaDisableOpen] = useState(false);
+  const [mfaDisablePassword, setMfaDisablePassword] = useState('');
+  const [mfaDisableCode, setMfaDisableCode] = useState('');
+  const [copiedSecurityItem, setCopiedSecurityItem] = useState<'secret' | 'backup' | null>(null);
+
+  const [emailVerifyFeedback, setEmailVerifyFeedback] = useState<string | null>(null);
+  const [emailVerifyToken, setEmailVerifyToken] = useState('');
+  const [securityLocalNotice, setSecurityLocalNotice] = useState<string | null>(null);
 
   useEffect(() => {
     if (!user) return;
@@ -80,6 +111,106 @@ export function ProfileView({
       setSavedFlag(true);
       window.setTimeout(() => setSavedFlag(false), 3000);
     }
+  };
+
+  const handleStartMfaSetup = async () => {
+    setSecurityLocalNotice(null);
+    setMfaBackupCodes(null);
+    const setup = await beginMfaSetup();
+    if (!setup) return;
+    // Generate QR strictly locally in browser so the TOTP secret never leaves this device
+    const qrDataUrl = await QRCode.toDataURL(setup.otpauthUri, {
+      width: 220,
+      margin: 2,
+      color: { dark: '#0A0A0A', light: '#FFFFFF' },
+    });
+    setMfaSetupData({ ...setup, qrDataUrl });
+    setMfaConfirmCode('');
+  };
+
+  const handleConfirmMfaSetup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const res = await confirmMfaSetup(mfaConfirmCode.trim());
+    if (!res) return;
+    setMfaBackupCodes(res.backupCodes);
+    setMfaSetupData(null);
+    setMfaConfirmCode('');
+    setSecurityLocalNotice(
+      locale === 'he'
+        ? 'אימות דו-שלבי הופעל בהצלחה. שמור את 8 קודי הגיבוי במקום בטוח.'
+        : locale === 'ka'
+        ? 'ორფაქტორიანი დაცვა გააქტიურდა. შეინახეთ 8 სარეზერვო კოდი უსაფრთხო ადგილას.'
+        : 'Two-factor authentication is now enabled. Store your 8 single-use backup codes safely.'
+    );
+  };
+
+  const handleDisableMfa = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const ok = await disableMfa(mfaDisablePassword, mfaDisableCode.trim());
+    if (!ok) return;
+    setMfaDisableOpen(false);
+    setMfaDisablePassword('');
+    setMfaDisableCode('');
+    setMfaBackupCodes(null);
+    setSecurityLocalNotice(
+      locale === 'he'
+        ? 'אימות דו-שלבי הושבת עבור חשבון זה.'
+        : locale === 'ka'
+        ? 'ორფაქტორიანი დაცვა გამორთულია.'
+        : 'Two-factor authentication has been disabled for your account.'
+    );
+  };
+
+  const handleRequestEmailVerification = async () => {
+    setEmailVerifyFeedback(null);
+    const res = await requestEmailVerification();
+    if (!res) return;
+    if (res.emailDelivery.delivered) {
+      setEmailVerifyFeedback(
+        locale === 'he'
+          ? 'אימייל אימות נשלח לכתובתך. הזן את קוד האימות למטה.'
+          : locale === 'ka'
+          ? 'დადასტურების წერილი გაიგზავნა. შეიყვანეთ კოდი ქვემოთ.'
+          : 'Verification email sent. Check your inbox and paste the verification code below.'
+      );
+    } else if (res.emailDelivery.status === 'not_configured') {
+      setEmailVerifyFeedback(
+        locale === 'he'
+          ? 'בקשת האימות נרשמה, אך ספק דוא״ל יוצא עדיין לא הוגדר בשרת.'
+          : locale === 'ka'
+          ? 'მოთხოვნა შეიქმნა, თუმცა ელფოსტის პროვაიდერი სერვერზე ჯერ არ არის კონფიგურირებული.'
+          : 'Verification token generated, but outbound email delivery is not configured on this server yet.'
+      );
+    } else {
+      setEmailVerifyFeedback(
+        locale === 'he'
+          ? 'שליחת הודעת האימות נכשלה. נסה שוב מאוחר יותר.'
+          : locale === 'ka'
+          ? 'დადასტურების წერილის გაგზავნა ვერ მოხერხდა. სცადეთ მოგვიანებით.'
+          : 'Could not deliver the verification email right now. Please try again later.'
+      );
+    }
+  };
+
+  const handleSubmitEmailVerifyToken = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const res = await verifyEmailToken(emailVerifyToken.trim());
+    if (!res) return;
+    setEmailVerifyToken('');
+    setEmailVerifyFeedback(
+      locale === 'he'
+        ? 'כתובת האימייל שלך אומתה בהצלחה.'
+        : locale === 'ka'
+        ? 'თქვენი ელფოსტა წარმატებით დადასტურდა.'
+        : 'Your email address has been verified.'
+    );
+  };
+
+  const copyText = (text: string, which: 'secret' | 'backup') => {
+    void navigator.clipboard?.writeText(text).then(() => {
+      setCopiedSecurityItem(which);
+      window.setTimeout(() => setCopiedSecurityItem(null), 2500);
+    });
   };
 
   return (
@@ -105,6 +236,21 @@ export function ProfileView({
               <span className="whitespace-nowrap">{t.ui.profilePage.switchPersonaButton}</span>
             </button>
           )}
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void signOutAllDevices()}
+            className="luxury-card inline-flex min-h-[42px] shrink-0 items-center gap-2 rounded-xl px-4 text-xs font-semibold text-slate-800 hover:border-[#F5C518]/50 disabled:opacity-60 dark:text-[#FFE26A]"
+          >
+            <ShieldOff className="h-4 w-4 shrink-0 text-[#8B6D1B] dark:text-[#F5C518]" aria-hidden="true" />
+            <span className="whitespace-nowrap">
+              {locale === 'he'
+                ? 'התנתק מכל המכשירים'
+                : locale === 'ka'
+                ? 'ყველა მოწყობილობიდან გასვლა'
+                : 'Sign Out All Devices'}
+            </span>
+          </button>
           <button
             type="button"
             onClick={signOut}
@@ -242,6 +388,378 @@ export function ProfileView({
               </button>
             </div>
           </form>
+
+          {/* Account Security: Two-Factor Authentication (TOTP MFA) & Email Verification */}
+          <section className="luxury-card rounded-2xl p-6 space-y-5">
+            <div className="flex items-center justify-between gap-3 border-b border-[#E2DED5] pb-4 dark:border-white/[0.08]">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="h-4 w-4 text-[#8B6D1B] dark:text-[#F5C518]" aria-hidden="true" />
+                <h2 className="font-display text-base font-bold text-slate-950 dark:text-[#FFFFFF]">
+                  {locale === 'he'
+                    ? 'אבטחת חשבון ואימות דו-שלבי'
+                    : locale === 'ka'
+                    ? 'ანგარიშის უსაფრთხოება და 2FA'
+                    : 'Account Security & Two-Factor Auth'}
+                </h2>
+              </div>
+              <span
+                className={`rounded-lg px-2.5 py-1 text-[11px] font-bold ${
+                  user.mfaEnabled
+                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-[#F5C518]/15 text-[#8B6D1B] dark:text-[#FFE26A]'
+                }`}
+              >
+                {user.mfaEnabled
+                  ? locale === 'he'
+                    ? '2FA פעיל'
+                    : locale === 'ka'
+                    ? '2FA ჩართულია'
+                    : '2FA Active'
+                  : locale === 'he'
+                  ? '2FA לא פעיל'
+                  : locale === 'ka'
+                  ? '2FA გამორთულია'
+                  : '2FA Off'}
+              </span>
+            </div>
+
+            {securityLocalNotice && (
+              <div className="rounded-xl border border-[#F5C518]/35 bg-[#F5C518]/10 px-3.5 py-2.5 text-xs font-semibold text-[#8B6D1B] dark:text-[#FFE26A]">
+                {securityLocalNotice}
+              </div>
+            )}
+
+            {/* Email Verification Block */}
+            <div className="rounded-xl border border-[#E2DED5] bg-[#F7F6F2]/70 p-4 dark:border-white/[0.08] dark:bg-[#0A0A0A]/60">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <MailCheck className="h-4 w-4 text-[#8B6D1B] dark:text-[#F5C518]" aria-hidden="true" />
+                  <div>
+                    <p className="text-xs font-bold text-slate-950 dark:text-[#FFFFFF]">
+                      {locale === 'he'
+                        ? 'אימות כתובת אימייל'
+                        : locale === 'ka'
+                        ? 'ელფოსტის ვერიფიკაცია'
+                        : 'Email Verification'}
+                    </p>
+                    <p dir="ltr" className="text-[11px] text-slate-500 dark:text-[#A3A3A3]">
+                      {user.email}
+                    </p>
+                  </div>
+                </div>
+                {user.emailVerified ? (
+                  <span className="inline-flex items-center gap-1 rounded-lg bg-emerald-500/15 px-2.5 py-1 text-[11px] font-bold text-emerald-700 dark:text-emerald-300">
+                    <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>
+                      {locale === 'he' ? 'מאומת' : locale === 'ka' ? 'დადასტურებულია' : 'Verified'}
+                    </span>
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleRequestEmailVerification()}
+                    className="btn-gold-luxury min-h-[36px] rounded-xl px-3.5 text-xs disabled:opacity-60"
+                  >
+                    {locale === 'he'
+                      ? 'שלח קוד אימות'
+                      : locale === 'ka'
+                      ? 'კოდის გაგზავნა'
+                      : 'Send Verification Email'}
+                  </button>
+                )}
+              </div>
+
+              {emailVerifyFeedback && (
+                <p className="mt-2.5 text-xs font-medium text-[#8B6D1B] dark:text-[#FFE26A]">
+                  {emailVerifyFeedback}
+                </p>
+              )}
+
+              {!user.emailVerified && (
+                <form onSubmit={handleSubmitEmailVerifyToken} className="mt-3 flex flex-col gap-2 sm:flex-row">
+                  <input
+                    type="text"
+                    dir="ltr"
+                    value={emailVerifyToken}
+                    onChange={(e) => setEmailVerifyToken(e.target.value)}
+                    placeholder={
+                      locale === 'he'
+                        ? 'הדבק קוד אימות מהמייל'
+                        : locale === 'ka'
+                        ? 'ჩასვით დადასტურების კოდი'
+                        : 'Paste verification code from email'
+                    }
+                    className="min-h-[38px] flex-1 rounded-xl border border-[#E2DED5] bg-white px-3 font-mono text-xs text-slate-950 outline-none focus:border-[#D4AF37] dark:border-white/[0.1] dark:bg-[#111111] dark:text-[#FFFFFF]"
+                  />
+                  <button
+                    type="submit"
+                    disabled={busy || emailVerifyToken.trim().length < 12}
+                    className="min-h-[38px] rounded-xl border border-[#D4AF37]/45 bg-[#D4AF37]/10 px-4 text-xs font-semibold text-[#8B6D1B] hover:bg-[#D4AF37]/20 disabled:opacity-50 dark:text-[#FFE26A]"
+                  >
+                    {locale === 'he' ? 'אמת' : locale === 'ka' ? 'დადასტურება' : 'Verify'}
+                  </button>
+                </form>
+              )}
+            </div>
+
+            {/* TOTP MFA Block */}
+            <div className="rounded-xl border border-[#E2DED5] bg-[#F7F6F2]/70 p-4 dark:border-white/[0.08] dark:bg-[#0A0A0A]/60 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <QrCode className="h-4 w-4 text-[#8B6D1B] dark:text-[#F5C518]" aria-hidden="true" />
+                  <div>
+                    <p className="text-xs font-bold text-slate-950 dark:text-[#FFFFFF]">
+                      {locale === 'he'
+                        ? 'אפליקציית אימות (TOTP 2FA)'
+                        : locale === 'ka'
+                        ? 'აუთენტიფიკატორის აპი (TOTP 2FA)'
+                        : 'Authenticator App (TOTP 2FA)'}
+                    </p>
+                    <p className="text-[11px] text-slate-500 dark:text-[#A3A3A3]">
+                      {locale === 'he'
+                        ? 'הגן על חשבונך באמצעות Google Authenticator, 1Password או Authy.'
+                        : locale === 'ka'
+                        ? 'დაიცავით ანგარიში Google Authenticator, 1Password ან Authy-ით.'
+                        : 'Protect your sign-in with Google Authenticator, 1Password, or Authy.'}
+                    </p>
+                  </div>
+                </div>
+
+                {!user.mfaEnabled && !mfaSetupData && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleStartMfaSetup()}
+                    className="btn-gold-luxury min-h-[38px] rounded-xl px-4 text-xs disabled:opacity-60"
+                  >
+                    {locale === 'he'
+                      ? 'הפעל 2FA'
+                      : locale === 'ka'
+                      ? '2FA-ს ჩართვა'
+                      : 'Enable 2FA'}
+                  </button>
+                )}
+
+                {user.mfaEnabled && (
+                  <button
+                    type="button"
+                    onClick={() => setMfaDisableOpen((v) => !v)}
+                    className="min-h-[36px] rounded-xl border border-rose-200 bg-rose-50 px-3.5 text-xs font-semibold text-rose-700 hover:bg-rose-100 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300"
+                  >
+                    {mfaDisableOpen
+                      ? locale === 'he'
+                        ? 'ביטול'
+                        : locale === 'ka'
+                        ? 'გაუქმება'
+                        : 'Cancel'
+                      : locale === 'he'
+                      ? 'השבת 2FA'
+                      : locale === 'ka'
+                      ? '2FA-ს გამორთვა'
+                      : 'Disable 2FA'}
+                  </button>
+                )}
+              </div>
+
+              {/* Active MFA QR Setup Wizard */}
+              {mfaSetupData && (
+                <div className="luxury-card-gold space-y-4 rounded-xl p-4">
+                  <div className="flex flex-col items-center gap-4 sm:flex-row sm:items-start">
+                    <div className="shrink-0 rounded-xl bg-white p-2.5 shadow-sm">
+                      <img
+                        src={mfaSetupData.qrDataUrl}
+                        alt="Authenticator QR Code"
+                        className="h-40 w-40"
+                      />
+                    </div>
+                    <div className="flex-1 space-y-3 text-xs">
+                      <p className="font-semibold text-slate-950 dark:text-[#FFFFFF]">
+                        {locale === 'he'
+                          ? '1. סרוק את קוד ה-QR באפליקציית האימות או הזן את המפתח ידנית:'
+                          : locale === 'ka'
+                          ? '1. დაასკანირეთ QR კოდი აუთენტიფიკატორში ან შეიყვანეთ გასაღები ხელით:'
+                          : '1. Scan this QR code in your authenticator app or enter the manual key:'}
+                      </p>
+                      <div className="flex items-center gap-2">
+                        <code
+                          dir="ltr"
+                          className="flex-1 break-all rounded-lg border border-[#D4AF37]/30 bg-white/80 px-2.5 py-2 font-mono text-[11px] font-bold text-slate-900 dark:bg-[#0A0A0A] dark:text-[#FFE26A]"
+                        >
+                          {mfaSetupData.secret}
+                        </code>
+                        <button
+                          type="button"
+                          onClick={() => copyText(mfaSetupData.secret, 'secret')}
+                          className="inline-flex min-h-[34px] shrink-0 items-center gap-1 rounded-lg border border-[#D4AF37]/40 px-2.5 text-[11px] font-semibold text-[#8B6D1B] dark:text-[#FFE26A]"
+                        >
+                          <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>
+                            {copiedSecurityItem === 'secret'
+                              ? locale === 'he'
+                                ? 'הועתק'
+                                : locale === 'ka'
+                                ? 'დაკოპირდა'
+                                : 'Copied'
+                              : locale === 'he'
+                              ? 'העתק'
+                              : locale === 'ka'
+                              ? 'კოპირება'
+                              : 'Copy'}
+                          </span>
+                        </button>
+                      </div>
+
+                      <form onSubmit={handleConfirmMfaSetup} className="space-y-2.5 pt-1">
+                        <label className="block font-semibold text-slate-800 dark:text-[#E8D59A]">
+                          {locale === 'he'
+                            ? '2. הזן קוד בן 6 ספרות לאישור:'
+                            : locale === 'ka'
+                            ? '2. შეიყვანეთ 6-ნიშნა კოდი დასადასტურებლად:'
+                            : '2. Enter the 6-digit verification code to confirm:'}
+                        </label>
+                        <div className="flex flex-wrap gap-2">
+                          <input
+                            type="text"
+                            dir="ltr"
+                            required
+                            inputMode="numeric"
+                            pattern="[0-9]{6}"
+                            maxLength={6}
+                            value={mfaConfirmCode}
+                            onChange={(e) => setMfaConfirmCode(e.target.value.replace(/\D/g, ''))}
+                            placeholder="123456"
+                            className="min-h-[40px] w-36 rounded-xl border border-[#D4AF37]/45 bg-white px-3 font-mono text-sm tracking-widest text-slate-950 outline-none focus:border-[#D4AF37] dark:bg-[#0A0A0A] dark:text-[#FFFFFF]"
+                          />
+                          <button
+                            type="submit"
+                            disabled={busy || mfaConfirmCode.length !== 6}
+                            className="btn-gold-luxury min-h-[40px] rounded-xl px-4 text-xs disabled:opacity-60"
+                          >
+                            {locale === 'he'
+                              ? 'אמת והפעל'
+                              : locale === 'ka'
+                              ? 'დადასტურება და ჩართვა'
+                              : 'Verify & Activate'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setMfaSetupData(null)}
+                            className="min-h-[40px] rounded-xl border border-[#E2DED5] px-3 text-xs font-semibold text-slate-600 dark:border-white/[0.1] dark:text-[#A3A3A3]"
+                          >
+                            {locale === 'he' ? 'ביטול' : locale === 'ka' ? 'გაუქმება' : 'Cancel'}
+                          </button>
+                        </div>
+                      </form>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* One-Time Backup Recovery Codes (shown once immediately after enrollment) */}
+              {mfaBackupCodes && mfaBackupCodes.length > 0 && (
+                <div className="luxury-card-gold space-y-3 rounded-xl p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-xs font-bold text-slate-950 dark:text-[#FFE26A]">
+                      <KeyRound className="h-4 w-4 text-[#8B6D1B] dark:text-[#F5C518]" aria-hidden="true" />
+                      <span>
+                        {locale === 'he'
+                          ? 'קודי גיבוי חד-פעמיים (שמור כעת — לא יוצגו שוב)'
+                          : locale === 'ka'
+                          ? 'ერთჯერადი სარეზერვო კოდები (შეინახეთ ახლავე)'
+                          : 'Single-Use Backup Recovery Codes (Save Now — Shown Once)'}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => copyText(mfaBackupCodes.join('\n'), 'backup')}
+                      className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-[#D4AF37]/45 px-2.5 text-[11px] font-semibold text-[#8B6D1B] dark:text-[#FFE26A]"
+                    >
+                      <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>
+                        {copiedSecurityItem === 'backup'
+                          ? locale === 'he'
+                            ? 'הועתקו!'
+                            : locale === 'ka'
+                            ? 'დაკოპირდა!'
+                            : 'Copied!'
+                          : locale === 'he'
+                          ? 'העתק הכל'
+                          : locale === 'ka'
+                          ? 'ყველას კოპირება'
+                          : 'Copy All'}
+                      </span>
+                    </button>
+                  </div>
+                  <div dir="ltr" className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                    {mfaBackupCodes.map((code) => (
+                      <div
+                        key={code}
+                        className="rounded-lg border border-[#D4AF37]/30 bg-white/80 px-2.5 py-1.5 text-center font-mono text-xs font-bold text-slate-900 dark:bg-[#0A0A0A] dark:text-[#FFE26A]"
+                      >
+                        {code}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Disable MFA Verification Form */}
+              {user.mfaEnabled && mfaDisableOpen && (
+                <form
+                  onSubmit={handleDisableMfa}
+                  className="space-y-3 rounded-xl border border-rose-200 bg-rose-50/70 p-4 dark:border-rose-900/50 dark:bg-rose-950/25"
+                >
+                  <p className="text-xs font-semibold text-rose-800 dark:text-rose-200">
+                    {locale === 'he'
+                      ? 'להשבתת 2FA, הזן את סיסמתך הנוכחית וקוד מאפליקציית האימות או קוד גיבוי.'
+                      : locale === 'ka'
+                      ? '2FA-ს გამოსართავად შეიყვანეთ მიმდინარე პაროლი და 2FA/სარეზერვო კოდი.'
+                      : 'Enter your current password and a valid authenticator or backup code to disable 2FA.'}
+                  </p>
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                    <input
+                      type="password"
+                      required
+                      autoComplete="current-password"
+                      value={mfaDisablePassword}
+                      onChange={(e) => setMfaDisablePassword(e.target.value)}
+                      placeholder={ext.auth.passwordLabel}
+                      className="min-h-[40px] rounded-xl border border-rose-200 bg-white px-3 text-xs text-slate-950 outline-none focus:border-rose-400 dark:border-rose-900/60 dark:bg-[#0A0A0A] dark:text-[#FFFFFF]"
+                    />
+                    <input
+                      type="text"
+                      dir="ltr"
+                      required
+                      value={mfaDisableCode}
+                      onChange={(e) => setMfaDisableCode(e.target.value)}
+                      placeholder={
+                        locale === 'he'
+                          ? 'קוד 6 ספרות או קוד גיבוי'
+                          : locale === 'ka'
+                          ? '6-ნიშნა ან სარეზერვო კოდი'
+                          : '6-digit or backup code'
+                      }
+                      className="min-h-[40px] rounded-xl border border-rose-200 bg-white px-3 font-mono text-xs text-slate-950 outline-none focus:border-rose-400 dark:border-rose-900/60 dark:bg-[#0A0A0A] dark:text-[#FFFFFF]"
+                    />
+                  </div>
+                  <div className="flex justify-end">
+                    <button
+                      type="submit"
+                      disabled={busy || !mfaDisablePassword || !mfaDisableCode.trim()}
+                      className="min-h-[38px] rounded-xl bg-rose-600 px-4 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-60"
+                    >
+                      {locale === 'he'
+                        ? 'אשר השבתת 2FA'
+                        : locale === 'ka'
+                        ? '2FA-ს გამორთვის დადასტურება'
+                        : 'Confirm Disable 2FA'}
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
+          </section>
 
           {/* Self-only Session History D-3.08 */}
           <section className="luxury-card rounded-2xl p-6">

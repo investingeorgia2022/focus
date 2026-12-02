@@ -5,6 +5,8 @@ import type {
   AnalyticsFilterParams,
   AppRole,
   AuditLogRecord,
+  BenefitFundingType,
+  BenefitsAnalyticsSummary,
   BusinessOnboardingInviteSummary,
   BusinessPlanOption,
   BusinessSubscriptionBundle,
@@ -16,6 +18,7 @@ import type {
   FocusInterruptionRecord,
   FocusSessionMode,
   FocusSessionRecord,
+  GlobalFinancialDashboardPayload,
   GoalRecord,
   GranularPermissionKey,
   LiveLessonSessionRecord,
@@ -28,10 +31,12 @@ import type {
   OrganizationRecord,
   OrganizationRewardBudgetConfig,
   PersonalAnalyticsSummary,
+  PlatformBusinessOwnerItem,
   PlatformPlanConfigRecord,
   PlatformSettingsRecord,
   RedemptionRecord,
   RedemptionStatus,
+  RewardCategoryRecord,
   RewardProviderType,
   RewardStoreItemRecord,
   SchoolGeofenceConfig,
@@ -117,11 +122,13 @@ export interface PlatformOverviewSummary {
 
 export interface PlatformControlOverviewPayload {
   isRootSuperAdmin: boolean;
+  officialRootOwnerEmail?: string;
   platformSettings?: PlatformSettingsRecord;
   platformPlans: PlatformPlanConfigRecord[];
   superAdmins: SanitizedUser[];
   pendingSuperAdminInvites: OrgInvitationSummary[];
   businessOnboardingInvites: BusinessOnboardingInviteSummary[];
+  businessOwners?: PlatformBusinessOwnerItem[];
   organizations: Array<{
     organization: OrganizationRecord;
     subscription: TenantSubscriptionRecord | null;
@@ -138,6 +145,16 @@ export interface PlatformControlOverviewPayload {
     activeOrganizations: number;
     suspendedOrganizations: number;
     totalUsers: number;
+    totalBusinessOwners?: number;
+    activeSubscriptions?: number;
+    trialSubscriptions?: number;
+    expiredSubscriptions?: number;
+    cancelledSubscriptions?: number;
+    payingOrganizations?: number;
+    unpaidOrganizations?: number;
+    mrrUsd?: number;
+    arrUsd?: number;
+    totalRevenueUsd?: number;
     totalFocusMinutes: number;
     totalSecurityDenials: number;
   };
@@ -160,6 +177,8 @@ export interface WorkspacePayload {
   subscriptionSummary?: WorkspaceSubscriptionSummary;
   structures: StructureUnitRecord[];
   storeItems: RewardStoreItemRecord[];
+  rewardCategories?: RewardCategoryRecord[];
+  benefitsAnalytics?: BenefitsAnalyticsSummary | null;
   mySessions: FocusSessionRecord[];
   activeSession: FocusSessionRecord | null;
   activeSessionEvents: FocusEventRecord[];
@@ -224,6 +243,8 @@ export interface BusinessOnboardingInvitePreviewPayload {
   valid: boolean;
   id: string;
   codePreview: string;
+  targetOrganizationId?: string;
+  targetOrganizationName?: string;
   intendedCompanyName?: string;
   intendedEmail?: string;
   planTier?: SubscriptionPlanTier;
@@ -266,6 +287,8 @@ export interface InvitationPreviewPayload {
 export interface AuthResponsePayload {
   token: string;
   workspace: WorkspacePayload;
+  rememberMe?: boolean;
+  expiresAt?: string;
 }
 
 export class FocusApiError extends Error {
@@ -330,10 +353,16 @@ export const focusApi = {
     ),
 
   getSession: () =>
-    apiRequest<{ session: AuthResponsePayload | null }>('/api/auth/session'),
+    apiRequest<{ session: AuthResponsePayload | null; expiredReason?: string }>('/api/auth/session'),
 
   logout: (token?: string | null) =>
     apiRequest<{ ok: boolean }>('/api/auth/logout', { method: 'POST', token }),
+
+  logoutAll: (token?: string | null) =>
+    apiRequest<{ ok: boolean; revokedCount: number }>('/api/auth/logout-all', {
+      method: 'POST',
+      token,
+    }),
 
   bootstrapAdmin: (payload: {
     displayName: string;
@@ -348,10 +377,61 @@ export const focusApi = {
       body: payload,
     }),
 
-  login: (email: string, password: string) =>
+  login: (
+    email: string,
+    password: string,
+    options?: { totpCode?: string; recoveryCode?: string; rememberMe?: boolean }
+  ) =>
     apiRequest<AuthResponsePayload>('/api/auth/login', {
       method: 'POST',
-      body: { email, password },
+      body: {
+        email,
+        password,
+        ...(options?.totpCode ? { totpCode: options.totpCode } : {}),
+        ...(options?.recoveryCode ? { recoveryCode: options.recoveryCode } : {}),
+        ...(options?.rememberMe !== undefined ? { rememberMe: Boolean(options.rememberMe) } : {}),
+      },
+    }),
+
+  beginMfaSetup: (token: string) =>
+    apiRequest<{ secret: string; otpauthUri: string; issuer: string }>('/api/auth/mfa/setup', {
+      method: 'POST',
+      token,
+    }),
+
+  confirmMfaSetup: (token: string, totpCode: string) =>
+    apiRequest<{ mfaEnabled: true; backupCodes: string[] }>('/api/auth/mfa/confirm', {
+      method: 'POST',
+      token,
+      body: { totpCode },
+    }),
+
+  disableMfa: (token: string, password: string, code: string) =>
+    apiRequest<{ mfaEnabled: false }>('/api/auth/mfa/disable', {
+      method: 'POST',
+      token,
+      body: { password, code },
+    }),
+
+  requestEmailVerification: (token: string) =>
+    apiRequest<{
+      accepted: true;
+      emailDelivery: {
+        delivered: boolean;
+        status: 'sent' | 'not_configured' | 'failed';
+        provider: string;
+        messageId?: string;
+        reason?: string;
+      };
+    }>('/api/auth/email-verification/request', {
+      method: 'POST',
+      token,
+    }),
+
+  verifyEmailToken: (verificationToken: string) =>
+    apiRequest<{ verified: true; email: string }>('/api/auth/email-verification/verify', {
+      method: 'POST',
+      body: { token: verificationToken },
     }),
 
   register: (payload: {
@@ -859,6 +939,11 @@ export const focusApi = {
       limitedTimeLabel?: string;
       targetAudience?: RewardStoreItemRecord['targetAudience'];
       allowedStructureIds?: string[];
+      allowedUserIds?: string[];
+      benefitType?: BenefitFundingType;
+      requiresApproval?: boolean;
+      employerApproved?: boolean;
+      recordedCostUsd?: number | null;
       fulfillmentType?: RewardStoreItemRecord['fulfillmentType'];
       providerType?: RewardProviderType;
       exclusive?: boolean;
@@ -893,6 +978,11 @@ export const focusApi = {
       exclusive?: boolean;
       targetAudience?: RewardStoreItemRecord['targetAudience'];
       allowedStructureIds?: string[];
+      allowedUserIds?: string[];
+      benefitType?: BenefitFundingType;
+      requiresApproval?: boolean;
+      employerApproved?: boolean;
+      recordedCostUsd?: number | null;
       providerType?: RewardProviderType;
       fulfillmentType?: RewardStoreItemRecord['fulfillmentType'];
       redemptionTerms?: string;
@@ -906,6 +996,89 @@ export const focusApi = {
       token,
       body: patch,
     }),
+
+  setBenefitOwnerApproval: (
+    token: string,
+    itemId: string,
+    approved: boolean,
+    orgId?: string
+  ) =>
+    apiRequest<WorkspacePayload>(
+      `/api/admin/store/items/${encodeURIComponent(itemId)}/owner-approval`,
+      {
+        method: 'POST',
+        token,
+        body: { approved, orgId },
+      }
+    ),
+
+  listRewardCategories: (token: string, orgId?: string) =>
+    apiRequest<{ categories: RewardCategoryRecord[] }>(
+      orgId
+        ? `/api/admin/reward-categories?orgId=${encodeURIComponent(orgId)}`
+        : '/api/admin/reward-categories',
+      { token }
+    ),
+
+  createRewardCategory: (
+    token: string,
+    payload: {
+      name: string;
+      description?: string;
+      defaultFundingType?: BenefitFundingType;
+      requiresOwnerApproval?: boolean;
+      targetOrgId?: string;
+    }
+  ) =>
+    apiRequest<WorkspacePayload>(
+      '/api/admin/reward-categories',
+      {
+        method: 'POST',
+        token,
+        body: payload,
+      }
+    ),
+
+  updateRewardCategory: (
+    token: string,
+    categoryId: string,
+    patch: {
+      name?: string;
+      description?: string;
+      defaultFundingType?: BenefitFundingType;
+      requiresOwnerApproval?: boolean;
+      active?: boolean;
+      sortOrder?: number;
+      orgId?: string;
+    }
+  ) =>
+    apiRequest<WorkspacePayload>(
+      `/api/admin/reward-categories/${encodeURIComponent(categoryId)}`,
+      {
+        method: 'PATCH',
+        token,
+        body: patch,
+      }
+    ),
+
+  deleteRewardCategory: (token: string, categoryId: string, orgId?: string) =>
+    apiRequest<WorkspacePayload>(
+      orgId
+        ? `/api/admin/reward-categories/${encodeURIComponent(categoryId)}?orgId=${encodeURIComponent(orgId)}`
+        : `/api/admin/reward-categories/${encodeURIComponent(categoryId)}`,
+      {
+        method: 'DELETE',
+        token,
+      }
+    ),
+
+  getBenefitsAnalytics: (token: string, orgId?: string) =>
+    apiRequest<BenefitsAnalyticsSummary>(
+      orgId
+        ? `/api/admin/benefits-analytics?orgId=${encodeURIComponent(orgId)}`
+        : '/api/admin/benefits-analytics',
+      { token }
+    ),
 
   replaceStoreItem: (
     token: string,
@@ -1276,6 +1449,7 @@ export const focusApi = {
         | 'grant_grace_period'
         | 'reactivate'
         | 'record_payment'
+        | 'record_failed_payment'
         | 'mark_unpaid'
         | 'update_settings';
       reason?: string;
@@ -1437,6 +1611,102 @@ export const focusApi = {
       body: planInput,
     }),
 
+  getGlobalFinancialDashboard: (token: string) =>
+    apiRequest<GlobalFinancialDashboardPayload>('/api/platform/financials', { token }),
+
+  createPlatformOrganization: (
+    token: string,
+    payload: {
+      name: string;
+      domain?: 'work' | 'school';
+      contactEmail?: string;
+      contactPhone?: string;
+      countryCode?: string;
+      currency?: SupportedCurrency;
+      timezone?: string;
+      planTier?: SubscriptionPlanTier;
+      billingCycle?: SubscriptionBillingCycle;
+      monthlyPriceUsd?: number;
+      seatLimit?: number;
+      startTrial?: boolean;
+      trialDays?: number;
+      recordInitialPayment?: boolean;
+      paymentMethod?: 'card' | 'wire_transfer' | 'invoice_net30' | 'manual_entry';
+      generateOwnerInvite?: boolean;
+      intendedOwnerEmail?: string;
+      inviteExpiresInDays?: number;
+      notes?: string;
+      stepUpPassword?: string;
+    }
+  ) =>
+    apiRequest<{
+      organization: OrganizationRecord;
+      subscription: TenantSubscriptionRecord;
+      businessOwnerInvite?: {
+        invite: BusinessOnboardingInviteSummary;
+        code: string;
+        token: string;
+      };
+      overview: PlatformControlOverviewPayload;
+    }>('/api/platform/organizations', {
+      method: 'POST',
+      token,
+      body: payload,
+    }),
+
+  updatePlatformOrganizationCommercial: (
+    token: string,
+    orgId: string,
+    patch: {
+      name?: string;
+      tagline?: string;
+      contactEmail?: string;
+      contactPhone?: string;
+      countryCode?: string;
+      currency?: SupportedCurrency;
+      timezone?: string;
+      seatLimit?: number;
+      planTier?: SubscriptionPlanTier;
+      monthlyPriceUsd?: number;
+      billingCycle?: SubscriptionBillingCycle;
+      status?: SubscriptionStatus;
+      notes?: string;
+      stepUpPassword?: string;
+    }
+  ) =>
+    apiRequest<PlatformControlOverviewPayload>(
+      `/api/platform/organizations/${encodeURIComponent(orgId)}`,
+      {
+        method: 'PATCH',
+        token,
+        body: patch,
+      }
+    ),
+
+  listPlatformBusinessOwners: (token: string) =>
+    apiRequest<{ businessOwners: PlatformBusinessOwnerItem[] }>('/api/platform/business-owners', {
+      token,
+    }),
+
+  updatePlatformBusinessOwner: (
+    token: string,
+    targetUserId: string,
+    payload: {
+      action: 'suspend' | 'reactivate' | 'reassign_org';
+      targetOrganizationId?: string;
+      reason?: string;
+      stepUpPassword?: string;
+    }
+  ) =>
+    apiRequest<PlatformControlOverviewPayload>(
+      `/api/platform/business-owners/${encodeURIComponent(targetUserId)}`,
+      {
+        method: 'PATCH',
+        token,
+        body: payload,
+      }
+    ),
+
   listBusinessOnboardingInvites: (token: string) =>
     apiRequest<{ businessOnboardingInvites: BusinessOnboardingInviteSummary[] }>(
       '/api/platform/business-invitations',
@@ -1446,6 +1716,7 @@ export const focusApi = {
   createBusinessOnboardingInvite: (
     token: string,
     payload: {
+      organizationId?: string;
       intendedCompanyName?: string;
       intendedEmail?: string;
       planTier?: SubscriptionPlanTier;

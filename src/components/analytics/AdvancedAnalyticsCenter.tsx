@@ -11,6 +11,8 @@ import {
 import { useFocusApp } from '../../context/FocusAppContext';
 import { APP_EXTENDED_COPY } from '../../i18n/appCopy';
 import {
+  localizeBenefitType,
+  localizeCategory,
   localizeRewardTitle,
   localizeStatus,
   localizeStructureName,
@@ -20,6 +22,7 @@ import type {
   AdvancedAnalyticsPayload,
   AnalyticsDateRangePreset,
   AnalyticsFilterParams,
+  BenefitsAnalyticsSummary,
 } from '../../server/types';
 import {
   AreaLineChart,
@@ -66,7 +69,8 @@ export function AdvancedAnalyticsCenter({
 }: AdvancedAnalyticsCenterProps) {
   const { locale } = useI18n();
   const ext = APP_EXTENDED_COPY[locale];
-  const { workspace, busy, fetchAdvancedAnalytics, downloadReportExport } = useFocusApp();
+  const { workspace, busy, fetchAdvancedAnalytics, fetchBenefitsAnalytics, downloadReportExport } =
+    useFocusApp();
 
   const [preset, setPreset] = useState<AnalyticsDateRangePreset>('month');
   const [startDate, setStartDate] = useState<string>('');
@@ -76,11 +80,20 @@ export function AdvancedAnalyticsCenter({
   const [analyticsData, setAnalyticsData] = useState<AdvancedAnalyticsPayload | null>(
     initialData ?? workspace?.advancedAnalytics ?? null
   );
+  const [benefitsData, setBenefitsData] = useState<BenefitsAnalyticsSummary | null>(
+    workspace?.benefitsAnalytics ?? null
+  );
   const [loadingAnalytics, setLoadingAnalytics] = useState(false);
 
   useEffect(() => {
     setAnalyticsData(initialData ?? workspace?.advancedAnalytics ?? null);
-  }, [initialData, workspace?.advancedAnalytics, workspace?.organization.id]);
+    setBenefitsData(workspace?.benefitsAnalytics ?? null);
+  }, [
+    initialData,
+    workspace?.advancedAnalytics,
+    workspace?.benefitsAnalytics,
+    workspace?.organization.id,
+  ]);
 
   const authorizedIds = workspace?.authorizedStructureIds;
   const filterStructures = useMemo(() => {
@@ -132,8 +145,12 @@ export function AdvancedAnalyticsCenter({
     };
     setLoadingAnalytics(true);
     try {
-      const next = await fetchAdvancedAnalytics(nextFilters);
+      const [next, nextBenefits] = await Promise.all([
+        fetchAdvancedAnalytics(nextFilters),
+        fetchBenefitsAnalytics().catch(() => null),
+      ]);
       if (next) setAnalyticsData(next);
+      if (nextBenefits) setBenefitsData(nextBenefits);
     } finally {
       setLoadingAnalytics(false);
     }
@@ -659,6 +676,240 @@ export function AdvancedAnalyticsCenter({
             />
           </ChartCard>
         </div>
+      )}
+
+      {/* Corporate Benefits & Incentives Analytics (Strictly Organization-Scoped) */}
+      {benefitsData && (
+        <section className="luxury-card rounded-2xl p-5 sm:p-6">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="font-display text-base font-bold text-slate-950 dark:text-[#FFFFFF]">
+                {locale === 'he'
+                  ? 'אנליטיקת הטבות ותמריצים ארגונית'
+                  : locale === 'ka'
+                  ? 'კორპორაციული ბენეფიტების და წახალისების ანალიტიკა'
+                  : 'Corporate Benefits & Incentives Analytics'}
+              </h3>
+              <p className="mt-0.5 text-xs text-slate-500 dark:text-[#A3A3A3]">
+                {locale === 'he'
+                  ? 'נתוני מימוש אמיתיים בלבד — התחייבויות כספיות מוצגות אך ורק כאשר הוזנה עלות מעסיק בפועל.'
+                  : locale === 'ka'
+                  ? 'მხოლოდ რეალური მოთხოვნების მონაცემები — ფინანსური ვალდებულებები ჩანს მხოლოდ დაფიქსირებული ხარჯების არსებობისას.'
+                  : 'Derived strictly from real claim records — financial liabilities display only when actual employer costs are recorded.'}
+              </p>
+            </div>
+            <span className="font-mono text-xs font-semibold tabular-nums text-[#8B6D1B] dark:text-[#FFE26A]">
+              {benefitsData.totalRedemptions}{' '}
+              {locale === 'he' ? 'מימושים' : locale === 'ka' ? 'მოთხოვნა' : 'claims'}
+              {benefitsData.pendingApprovalCount > 0
+                ? ` · ${benefitsData.pendingApprovalCount} ${
+                    locale === 'he'
+                      ? 'ממתינים לאישור'
+                      : locale === 'ka'
+                      ? 'ელოდება დამტკიცებას'
+                      : 'pending approval'
+                  }`
+                : ''}
+            </span>
+          </div>
+
+          <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
+            <div className="rounded-xl border border-[#E2DED5] bg-[#F7F6F2]/70 p-3.5 dark:border-white/[0.08] dark:bg-[#0A0A0A]">
+              <p className="text-[11px] font-medium text-slate-500 dark:text-[#A3A3A3]">
+                {locale === 'he'
+                  ? 'סה"כ מימושים (מאושר / ממתין)'
+                  : locale === 'ka'
+                  ? 'სულ მოთხოვნები (დასრულებული / მოლოდინში)'
+                  : 'Total Benefit Claims'}
+              </p>
+              <p className="mt-1 font-mono text-xl font-extrabold tabular-nums text-slate-950 dark:text-[#FFFFFF]">
+                {benefitsData.totalRedemptions}
+              </p>
+              <p className="mt-0.5 text-[11px] text-slate-500 dark:text-[#A3A3A3]">
+                {benefitsData.fulfilledCount}{' '}
+                {locale === 'he' ? 'הושלמו' : locale === 'ka' ? 'დასრულებული' : 'fulfilled'} ·{' '}
+                {benefitsData.pendingApprovalCount}{' '}
+                {locale === 'he' ? 'ממתינים' : locale === 'ka' ? 'მოლოდინში' : 'pending'}
+              </p>
+            </div>
+
+            <div className="rounded-xl border border-[#E2DED5] bg-[#F7F6F2]/70 p-3.5 dark:border-white/[0.08] dark:bg-[#0A0A0A]">
+              <p className="text-[11px] font-medium text-slate-500 dark:text-[#A3A3A3]">
+                {locale === 'he'
+                  ? 'FocusCoins שמומשו'
+                  : locale === 'ka'
+                  ? 'გამოყენებული FocusCoins'
+                  : 'FocusCoins Claimed'}
+              </p>
+              <p className="mt-1 font-mono text-xl font-extrabold tabular-nums text-[#8B6D1B] dark:text-[#FFE26A]">
+                {benefitsData.totalCoinsRedeemed.toLocaleString()}
+              </p>
+              <p className="mt-0.5 text-[11px] text-slate-500 dark:text-[#A3A3A3]">
+                {benefitsData.cancelledOrRejectedCount}{' '}
+                {locale === 'he' ? 'בוטלו / נדחו' : locale === 'ka' ? 'გაუქმებული / უარყოფილი' : 'cancelled / declined'}
+              </p>
+            </div>
+
+            <div className="rounded-xl border border-[#E2DED5] bg-[#F7F6F2]/70 p-3.5 dark:border-white/[0.08] dark:bg-[#0A0A0A]">
+              <p className="text-[11px] font-medium text-slate-500 dark:text-[#A3A3A3]">
+                {locale === 'he'
+                  ? 'התחייבויות כספיות מתועדות'
+                  : locale === 'ka'
+                  ? 'დაფიქსირებული ფინანსური ვალდებულებები'
+                  : 'Recorded Monetary Liabilities'}
+              </p>
+              <p className="mt-1 font-mono text-xl font-extrabold tabular-nums text-slate-950 dark:text-[#FFFFFF]">
+                {benefitsData.hasRecordedFinancialCosts
+                  ? `$${benefitsData.outstandingLiabilitiesUsd.toLocaleString(undefined, {
+                      minimumFractionDigits: 2,
+                      maximumFractionDigits: 2,
+                    })}`
+                  : '—'}
+              </p>
+              <p className="mt-0.5 text-[11px] text-slate-500 dark:text-[#A3A3A3]">
+                {benefitsData.hasRecordedFinancialCosts
+                  ? `${
+                      locale === 'he' ? 'מומש בפועל:' : locale === 'ka' ? 'გაცემული:' : 'Fulfilled:'
+                    } $${benefitsData.fulfilledSpendUsd.toFixed(2)}`
+                  : locale === 'he'
+                  ? 'לא הוזנו עלויות כספיות'
+                  : locale === 'ka'
+                  ? 'ფინანსური ხარჯები არ არის დაფიქსირებული'
+                  : 'No monetary costs recorded'}
+              </p>
+            </div>
+
+            <div className="rounded-xl border border-[#E2DED5] bg-[#F7F6F2]/70 p-3.5 dark:border-white/[0.08] dark:bg-[#0A0A0A]">
+              <p className="text-[11px] font-medium text-slate-500 dark:text-[#A3A3A3]">
+                {locale === 'he'
+                  ? 'ניצול תקציב חודשי'
+                  : locale === 'ka'
+                  ? 'ყოველთვიური ბიუჯეტის ათვისება'
+                  : 'Monthly Budget Utilization'}
+              </p>
+              <p className="mt-1 font-mono text-xl font-extrabold tabular-nums text-slate-950 dark:text-[#FFFFFF]">
+                {benefitsData.budgetUtilizationPct !== null
+                  ? `${benefitsData.budgetUtilizationPct}%`
+                  : '—'}
+              </p>
+              <p className="mt-0.5 text-[11px] text-slate-500 dark:text-[#A3A3A3]">
+                {benefitsData.monthlyCashBudgetUsd
+                  ? `${locale === 'he' ? 'תקרה:' : locale === 'ka' ? 'ლიმიტი:' : 'Cap:'} $${benefitsData.monthlyCashBudgetUsd.toLocaleString()}`
+                  : locale === 'he'
+                  ? 'לא הוגדרה תקרת תקציב'
+                  : locale === 'ka'
+                  ? 'ბიუჯეტის ლიმიტი არ არის მითითებული'
+                  : 'No monthly cap configured'}
+              </p>
+            </div>
+          </div>
+
+          <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-3">
+            {/* Popular Corporate Benefits */}
+            <div className="rounded-xl border border-[#E2DED5] bg-[#F7F6F2]/50 p-4 dark:border-white/[0.08] dark:bg-[#0A0A0A]">
+              <h4 className="text-xs font-bold text-slate-900 dark:text-[#FFFFFF]">
+                {locale === 'he'
+                  ? 'ההטבות המבוקשות ביותר'
+                  : locale === 'ka'
+                  ? 'ყველაზე მოთხოვნადი ბენეფიტები'
+                  : 'Most Claimed Corporate Benefits'}
+              </h4>
+              {benefitsData.mostPopularBenefits.length === 0 ? (
+                <p className="mt-2 text-xs text-slate-500 dark:text-[#A3A3A3]">
+                  {ext.analyticsCenter.emptyDataTitle}
+                </p>
+              ) : (
+                <ul className="mt-2.5 divide-y divide-[#E2DED5] dark:divide-white/[0.06]">
+                  {benefitsData.mostPopularBenefits.slice(0, 5).map((item) => (
+                    <li key={item.rewardId} className="flex items-center justify-between gap-2 py-2 text-xs">
+                      <div className="min-w-0">
+                        <p className="truncate font-semibold text-slate-900 dark:text-[#FFFFFF]">
+                          {localizeRewardTitle(item.rewardId, item.title, locale)}
+                        </p>
+                        <p className="truncate text-[11px] text-slate-500 dark:text-[#A3A3A3]">
+                          {localizeCategory(item.category, locale)} ·{' '}
+                          {localizeBenefitType(item.benefitType, locale)}
+                        </p>
+                      </div>
+                      <span className="shrink-0 font-mono font-bold tabular-nums text-[#8B6D1B] dark:text-[#FFE26A]">
+                        {item.claimCount}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+
+            {/* Department Participation */}
+            <div className="rounded-xl border border-[#E2DED5] bg-[#F7F6F2]/50 p-4 dark:border-white/[0.08] dark:bg-[#0A0A0A]">
+              <h4 className="text-xs font-bold text-slate-900 dark:text-[#FFFFFF]">
+                {locale === 'he'
+                  ? 'השתתפות לפי מחלקה / צוות'
+                  : locale === 'ka'
+                  ? 'ჩართულობა დეპარტამენტების მიხედვით'
+                  : 'Department-Level Participation'}
+              </h4>
+              {benefitsData.departmentParticipation.length === 0 ? (
+                <p className="mt-2 text-xs text-slate-500 dark:text-[#A3A3A3]">
+                  {ext.analyticsCenter.emptyDataTitle}
+                </p>
+              ) : (
+                <ul className="mt-2.5 divide-y divide-[#E2DED5] dark:divide-white/[0.06]">
+                  {benefitsData.departmentParticipation.map((dept) => (
+                    <li
+                      key={dept.structureId ?? dept.structureName}
+                      className="flex items-center justify-between gap-2 py-2 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <p className="truncate font-semibold text-slate-900 dark:text-[#FFFFFF]">
+                          {dept.structureName}
+                        </p>
+                        <p className="text-[11px] text-slate-500 dark:text-[#A3A3A3]">
+                          {dept.uniqueClaimants}{' '}
+                          {locale === 'he' ? 'עובדים' : locale === 'ka' ? 'თანამშრომელი' : 'employees'} ·{' '}
+                          {dept.claimCount}{' '}
+                          {locale === 'he' ? 'מימושים' : locale === 'ka' ? 'მოთხოვნა' : 'claims'}
+                        </p>
+                      </div>
+                      <span className="shrink-0 font-mono font-bold tabular-nums text-[#8B6D1B] dark:text-[#FFE26A]">
+                        {dept.coinsSpent.toLocaleString()}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+
+            {/* Funding Classification Breakdown */}
+            <div className="rounded-xl border border-[#E2DED5] bg-[#F7F6F2]/50 p-4 dark:border-white/[0.08] dark:bg-[#0A0A0A]">
+              <h4 className="text-xs font-bold text-slate-900 dark:text-[#FFFFFF]">
+                {locale === 'he'
+                  ? 'פילוח לפי סוג מימון'
+                  : locale === 'ka'
+                  ? 'დაფინანსების ტიპების განაწილება'
+                  : 'Claims by Funding Type'}
+              </h4>
+              <ul className="mt-2.5 divide-y divide-[#E2DED5] dark:divide-white/[0.06]">
+                {benefitsData.fundingTypeBreakdown.map((row) => (
+                  <li key={row.benefitType} className="flex items-center justify-between gap-2 py-2 text-xs">
+                    <div className="min-w-0">
+                      <p className="truncate font-semibold text-slate-900 dark:text-[#FFFFFF]">
+                        {localizeBenefitType(row.benefitType, locale)}
+                      </p>
+                      <p className="text-[11px] text-slate-500 dark:text-[#A3A3A3]">
+                        {row.coinsSpent.toLocaleString()} {ext.store.coinsUnit}
+                        {row.recordedCostUsd > 0 ? ` · $${row.recordedCostUsd.toFixed(2)}` : ''}
+                      </p>
+                    </div>
+                    <span className="shrink-0 font-mono font-bold tabular-nums text-[#8B6D1B] dark:text-[#FFE26A]">
+                      {row.count}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </div>
+        </section>
       )}
     </div>
   );

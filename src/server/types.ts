@@ -383,7 +383,235 @@ export type SubscriptionHistoryAction =
   | 'payment_recorded'
   | 'payment_marked_unpaid'
   | 'expiration_notice_sent'
-  | 'permanently_deleted';
+  | 'permanently_deleted'
+  | 'downgrade_scheduled'
+  | 'downgrade_applied'
+  | 'upgrade_requested'
+  | 'upgrade_activated'
+  | 'additional_seats_requested'
+  | 'additional_seats_activated'
+  | 'temporary_entitlement_granted'
+  | 'temporary_entitlement_revoked'
+  | 'temporary_entitlement_expired'
+  | 'entitlement_revalidated';
+
+export type OfficialPlanCode = 'starter' | 'growth' | 'enterprise';
+
+export type EntitlementFeatureKey =
+  | 'focus_coins_standard'
+  | 'standard_rewards_catalog'
+  | 'basic_weekly_analytics'
+  | 'privacy_d308'
+  | 'localization_en_he_rtl'
+  | 'unlimited_teams_departments'
+  | 'full_analytics_center'
+  | 'csv_json_exports'
+  | 'customized_rewards_catalog'
+  | 'monthly_coin_budgets'
+  | 'multi_branch_hierarchy'
+  | 'enterprise_analytics'
+  | 'enterprise_sla_config'
+  | 'enterprise_department_budgets'
+  | 'enterprise_approval_workflows'
+  | 'enterprise_audit_logs'
+  | 'enterprise_seat_expansion';
+
+export type EntitlementComplianceStatus = 'COMPLIANT' | 'WARNING' | 'VIOLATION' | 'EXPIRED';
+
+export interface OfficialPlanMatrixDefinition {
+  tier: OfficialPlanCode;
+  name: string;
+  monthlyPriceUsd: number;
+  annualPriceUsd?: number;
+  includedSeats: number;
+  maxTeams: number | null; // null = unlimited
+  allowsAdditionalSeats: boolean;
+  perExtraSeatUsd: number;
+  features: EntitlementFeatureKey[];
+  highlights: string[];
+  active: boolean;
+  updatedAt?: string;
+  updatedById?: string;
+}
+
+export interface TemporaryEntitlementGrantRecord {
+  id: string;
+  organizationId: string;
+  organizationName: string;
+  featureKey?: EntitlementFeatureKey;
+  extraSeats?: number;
+  reason: string;
+  grantedById: string;
+  grantedByName: string;
+  createdAt: string;
+  expiresAt: string;
+  revokedAt?: string;
+  revokedById?: string;
+  revokedReason?: string;
+  status: 'active' | 'expired' | 'revoked';
+}
+
+export interface AdditionalSeatPurchaseRecord {
+  id: string;
+  organizationId: string;
+  subscriptionId: string;
+  seatDelta: number;
+  unitPriceUsd: number;
+  totalAmountUsd: number;
+  billingCycle: SubscriptionBillingCycle;
+  paymentStatus: 'pending' | 'paid' | 'failed' | 'cancelled';
+  provider?: 'stripe' | 'paddle' | 'tranzila' | 'manual';
+  providerTransactionId?: string;
+  activatedAt?: string;
+  authorizedById?: string;
+  authorizedByName?: string;
+  reason?: string;
+  createdAt: string;
+}
+
+export interface EntitlementViolationRecord {
+  id: string;
+  organizationId: string;
+  organizationName: string;
+  affectedFeature: string;
+  expectedEntitlement: string;
+  actualAttemptOrDiscrepancy: string;
+  severity: 'warning' | 'violation' | 'expired';
+  detectionSource:
+    | 'api_guard'
+    | 'seat_guard'
+    | 'team_guard'
+    | 'config_audit'
+    | 'webhook_reconcile'
+    | 'client_mismatch';
+  actorUserId?: string;
+  actorRole?: AppRole;
+  createdAt: string;
+  resolutionStatus: 'open' | 'resolved';
+  resolvedById?: string;
+  resolvedByName?: string;
+  resolvedAt?: string;
+  resolutionNote?: string;
+}
+
+export interface DepartmentBudgetAllocationRecord {
+  id: string;
+  organizationId: string;
+  structureId: string;
+  structureName: string;
+  monthlyCoinBudget: number;
+  monthlyCashBudgetUsd: number;
+  alertThresholdPct: number;
+  updatedById: string;
+  updatedByName: string;
+  updatedAt: string;
+}
+
+export interface EnterpriseSlaConfigRecord {
+  organizationId: string;
+  responseTargetHours: number;
+  uptimeCommitmentPct: number;
+  dedicatedSupportChannel: string;
+  escalationEmail: string;
+  escalationNotes?: string;
+  updatedById: string;
+  updatedByName: string;
+  updatedAt: string;
+}
+
+export interface ApprovalWorkflowConfigRecord {
+  organizationId: string;
+  enabled: boolean;
+  autoApproveBelowCoins: number;
+  requireManagerApproval: boolean;
+  requireOwnerApprovalAboveCoins: number;
+  approverRoles: AppRole[];
+  updatedById: string;
+  updatedByName: string;
+  updatedAt: string;
+}
+
+export interface ScheduledPlanChangeRecord {
+  targetPlanTier: OfficialPlanCode;
+  targetSeatLimit: number;
+  effectiveAt: string;
+  requestedById: string;
+  requestedByName: string;
+  requestedAt: string;
+  reason?: string;
+}
+
+export interface PendingUpgradeIntentRecord {
+  id: string;
+  targetPlanTier: OfficialPlanCode;
+  billingCycle: SubscriptionBillingCycle;
+  requestedSeatLimit: number;
+  quotedMonthlyPriceUsd: number;
+  requestedById: string;
+  requestedByName: string;
+  requestedAt: string;
+  status: 'pending_payment' | 'activated' | 'cancelled';
+}
+
+export interface OrganizationEntitlementSnapshot {
+  organizationId: string;
+  organizationName: string;
+  planTier: SubscriptionPlanTier;
+  effectiveOfficialPlan: OfficialPlanCode;
+  planName: string;
+  subscriptionStatus: SubscriptionStatus;
+  paymentStatus: 'paid' | 'pending' | 'overdue' | 'failed';
+  isTrial: boolean;
+  gracePeriodActive: boolean;
+  gracePeriodEndsAt?: string;
+  startDate: string;
+  renewalDate: string;
+  expirationDate: string;
+  includedSeats: number;
+  additionalPurchasedSeats: number;
+  temporaryExtraSeats: number;
+  effectiveSeatLimit: number;
+  usedSeats: number;
+  remainingSeats: number;
+  maxTeams: number | null;
+  usedTeams: number;
+  usedDepartments: number;
+  usedBranches: number;
+  enabledFeatures: EntitlementFeatureKey[];
+  lockedFeatures: EntitlementFeatureKey[];
+  featureMap: Record<EntitlementFeatureKey, boolean>;
+  activeTemporaryGrants: TemporaryEntitlementGrantRecord[];
+  expiredTemporaryGrantsCount: number;
+  scheduledPlanChange?: ScheduledPlanChangeRecord;
+  pendingUpgrade?: PendingUpgradeIntentRecord;
+  lastVerifiedAt: string;
+  complianceStatus: EntitlementComplianceStatus;
+  complianceReasons: string[];
+}
+
+export interface FeatureEntitlementAuditOrgRow extends OrganizationEntitlementSnapshot {
+  monthlyPriceUsd: number;
+  openViolationsCount: number;
+  recentViolationAt?: string;
+}
+
+export interface FeatureEntitlementAuditBundle {
+  generatedAt: string;
+  summary: {
+    totalOrganizations: number;
+    compliantCount: number;
+    warningCount: number;
+    violationCount: number;
+    expiredCount: number;
+    openViolationsCount: number;
+    activeTemporaryGrantsCount: number;
+  };
+  organizations: FeatureEntitlementAuditOrgRow[];
+  violations: EntitlementViolationRecord[];
+  temporaryGrants: TemporaryEntitlementGrantRecord[];
+  seatPurchases: AdditionalSeatPurchaseRecord[];
+  officialPlanMatrix: OfficialPlanMatrixDefinition[];
+}
 
 export interface TenantSubscriptionRecord {
   id: string;
@@ -401,12 +629,17 @@ export interface TenantSubscriptionRecord {
   contractPriceUsd: number;
   currency: SupportedCurrency;
   seatLimit: number;
+  includedSeats?: number;
+  additionalPurchasedSeats?: number;
+  scheduledPlanChange?: ScheduledPlanChangeRecord;
+  pendingUpgrade?: PendingUpgradeIntentRecord;
+  lastEntitlementVerifiedAt?: string;
   originalStartDate: string;
   startDate: string;
   endDate: string;
   status: SubscriptionStatus;
   accessBlocked: boolean;
-  paymentStatus: 'paid' | 'pending' | 'overdue';
+  paymentStatus: 'paid' | 'pending' | 'overdue' | 'failed';
   outstandingBalanceUsd: number;
   blockWhenUnpaid: boolean;
   autoRenew: boolean;
@@ -425,6 +658,11 @@ export interface TenantSubscriptionRecord {
   trialStartedAt?: string;
   trialEndsAt?: string;
   invitedByPlatformCodeId?: string;
+  paymentProvider?: 'stripe' | 'paddle' | 'tranzila' | 'manual';
+  providerCustomerId?: string;
+  providerSubscriptionId?: string;
+  failedPaymentRetries?: number;
+  nextPaymentRetryAt?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -442,6 +680,9 @@ export interface SubscriptionPaymentRecord {
   paidAt?: string;
   method: 'card' | 'wire_transfer' | 'invoice_net30' | 'manual_entry';
   invoiceNumber: string;
+  provider?: 'stripe' | 'paddle' | 'tranzila' | 'manual';
+  providerTransactionId?: string;
+  receiptUrl?: string;
   notes?: string;
   recordedById: string;
   recordedByName: string;
@@ -501,9 +742,16 @@ export interface SubscriptionReportMetrics {
     cancellationRatePct: number;
     monthlyRevenueUsd: number;
     annualRevenueUsd: number;
+    totalRevenueUsd?: number;
     mrrUsd: number;
     arrUsd: number;
     outstandingPaymentsUsd: number;
+    trialSubscriptions?: number;
+    payingOrganizationsCount?: number;
+    unpaidOrganizationsCount?: number;
+    failedPaymentsCount?: number;
+    failedPaymentsUsd?: number;
+    totalBusinessOwnersCount?: number;
   };
   charts: {
     customerGrowthOverTime: Array<{
@@ -522,6 +770,86 @@ export interface SubscriptionReportMetrics {
       count: number;
     }>;
   };
+}
+
+export interface RevenueByPlanItem {
+  planTier: SubscriptionPlanTier;
+  planName: string;
+  organizationsCount: number;
+  payingOrganizationsCount: number;
+  mrrUsd: number;
+  collectedRevenueUsd: number;
+}
+
+export interface RevenuePerOrganizationItem {
+  organizationId: string;
+  organizationName: string;
+  planTier: SubscriptionPlanTier;
+  planName: string;
+  subscriptionStatus: SubscriptionStatus;
+  paymentStatus: SubscriptionPaymentStatus;
+  billingCycle: SubscriptionBillingCycle;
+  monthlyPriceUsd: number;
+  totalCollectedUsd: number;
+  outstandingBalanceUsd: number;
+  failedPaymentsCount: number;
+  lastPaymentDate?: string;
+  nextBillingDate?: string;
+  isTrial: boolean;
+}
+
+export interface GlobalFinancialDashboardPayload {
+  generatedAt: string;
+  paymentGatewayConnected: boolean;
+  summary: {
+    totalRevenueUsd: number;
+    monthlyRevenueUsd: number;
+    annualRevenueUsd: number;
+    mrrUsd: number;
+    arrUsd: number;
+    payingOrganizationsCount: number;
+    unpaidOrganizationsCount: number;
+    trialOrganizationsCount: number;
+    activeSubscriptionsCount: number;
+    newSubscriptionsThisMonth: number;
+    cancelledSubscriptionsCount: number;
+    suspendedSubscriptionsCount: number;
+    expiredSubscriptionsCount: number;
+    outstandingPaymentsUsd: number;
+    failedPaymentsCount: number;
+    failedPaymentsUsd: number;
+  };
+  revenueByPlan: RevenueByPlanItem[];
+  revenuePerOrganization: RevenuePerOrganizationItem[];
+  monthlyReport: Array<{
+    month: string;
+    collectedRevenueUsd: number;
+    failedRevenueUsd: number;
+    mrrUsd: number;
+    newSubscriptions: number;
+    cancellations: number;
+  }>;
+  annualReport: Array<{
+    year: string;
+    collectedRevenueUsd: number;
+    mrrUsd: number;
+    newSubscriptions: number;
+    cancellations: number;
+  }>;
+  recentPayments: Array<SubscriptionPaymentRecord & { organizationName: string }>;
+}
+
+export interface PlatformBusinessOwnerItem {
+  user: Omit<UserAccountRecord, 'passwordHash'>;
+  organizationId: string;
+  organizationName: string;
+  organizationStatus: SubscriptionStatus;
+  organizationAccessBlocked: boolean;
+  subscriptionPlan: string;
+  subscriptionStatus: SubscriptionStatus;
+  paymentStatus: SubscriptionPaymentStatus;
+  monthlyPriceUsd: number;
+  recentSecurityEvents: AuditLogRecord[];
 }
 
 export interface EnrichedSubscriptionItem {
@@ -555,6 +883,10 @@ export interface BusinessSubscriptionBundle {
   item: EnrichedSubscriptionItem;
   availablePlans: BusinessPlanOption[];
   monthlyPlanEstimateUsd: number;
+  entitlements: OrganizationEntitlementSnapshot;
+  planMatrix: OfficialPlanMatrixDefinition[];
+  seatPurchases: AdditionalSeatPurchaseRecord[];
+  temporaryGrants: TemporaryEntitlementGrantRecord[];
 }
 
 export type DayOfWeekIndex = 0 | 1 | 2 | 3 | 4 | 5 | 6;
@@ -851,6 +1183,14 @@ export interface UserAccountRecord {
   status: 'active' | 'invited' | 'suspended';
   mustSetPassword?: boolean;
   invitedAt?: string;
+  emailVerified?: boolean;
+  emailVerifiedAt?: string;
+  mfaEnabled?: boolean;
+  mfaSecretEncrypted?: string;
+  mfaPendingSecretEncrypted?: string;
+  mfaBackupCodeHashes?: string[];
+  mfaLastUsedStep?: number;
+  mfaEnrolledAt?: string;
   coinsBalance: number;
   lifetimeCoinsEarned: number;
   streakDays: number;
@@ -1040,6 +1380,117 @@ export interface GoalRecord {
 
 export type RewardProviderType = 'organization' | 'external_partner' | 'demo_preview';
 
+export type BenefitFundingType =
+  | 'employer_funded'
+  | 'third_party_voucher'
+  | 'non_monetary_privilege';
+
+export interface RewardCategoryRecord {
+  id: string;
+  organizationId: string;
+  slug: string;
+  name: string;
+  description: string;
+  defaultImageUrl?: string;
+  defaultFundingType?: BenefitFundingType;
+  requiresOwnerApproval?: boolean;
+  isDefault: boolean;
+  active: boolean;
+  sortOrder: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DefaultEnterpriseCategoryTemplate {
+  readonly slug: string;
+  readonly name: string;
+  readonly description: string;
+  readonly defaultImageUrl: string;
+  readonly defaultBenefitType: BenefitFundingType;
+  readonly requiresOwnerApprovalByDefault: boolean;
+  readonly sortOrder: number;
+}
+
+export const DEFAULT_ENTERPRISE_BENEFIT_CATEGORIES: readonly DefaultEnterpriseCategoryTemplate[] = [
+  {
+    slug: 'financial-incentives',
+    name: 'Financial Incentives',
+    description: 'Employer-approved monetary bonuses, performance incentive vouchers, and authorized one-time awards.',
+    defaultImageUrl: '/src/assets/images/benefit_financial_incentive_1796228554208.jpg',
+    defaultBenefitType: 'employer_funded',
+    requiresOwnerApprovalByDefault: true,
+    sortOrder: 1,
+  },
+  {
+    slug: 'food-dining',
+    name: 'Food & Dining',
+    description: 'Corporate restaurant vouchers, meal allowances, specialty coffee credits, and executive dining experiences.',
+    defaultImageUrl: '/src/assets/images/reward_fine_dining_experience_1796230423057.jpg',
+    defaultBenefitType: 'third_party_voucher',
+    requiresOwnerApprovalByDefault: false,
+    sortOrder: 2,
+  },
+  {
+    slug: 'time-flexibility',
+    name: 'Time & Flexibility',
+    description: 'Employer-approved paid time off credits, early departure privileges, and flexible scheduling benefits.',
+    defaultImageUrl: '/src/assets/images/benefit_time_flexibility_1796228555709.jpg',
+    defaultBenefitType: 'non_monetary_privilege',
+    requiresOwnerApprovalByDefault: true,
+    sortOrder: 3,
+  },
+  {
+    slug: 'wellness-lifestyle',
+    name: 'Wellness & Lifestyle',
+    description: 'Fitness club memberships, spa and wellness packages, ergonomic recovery kits, and health stipends.',
+    defaultImageUrl: '/src/assets/images/reward_wellness_spa_fitness_1796230424162.jpg',
+    defaultBenefitType: 'third_party_voucher',
+    requiresOwnerApprovalByDefault: false,
+    sortOrder: 4,
+  },
+  {
+    slug: 'technology-equipment',
+    name: 'Technology & Equipment',
+    description: 'Noise-canceling headphones, executive audio, smartwatches, and ergonomic workspace equipment.',
+    defaultImageUrl: '/src/assets/images/reward_technology_audio_watch_1796230423666.jpg',
+    defaultBenefitType: 'employer_funded',
+    requiresOwnerApprovalByDefault: false,
+    sortOrder: 5,
+  },
+  {
+    slug: 'professional-development',
+    name: 'Professional Development',
+    description: 'Executive courses, industry certifications, conference passes, and annual learning budgets.',
+    defaultImageUrl: '/src/assets/images/benefit_prof_development_1796228556571.jpg',
+    defaultBenefitType: 'employer_funded',
+    requiresOwnerApprovalByDefault: false,
+    sortOrder: 6,
+  },
+  {
+    slug: 'premium-experiences',
+    name: 'Premium Experiences',
+    description: 'Boutique hotel stays, weekend hospitality retreats, travel vouchers, and curated executive events.',
+    defaultImageUrl: '/src/assets/images/benefit_premium_experience_1796228556745.jpg',
+    defaultBenefitType: 'third_party_voucher',
+    requiresOwnerApprovalByDefault: false,
+    sortOrder: 7,
+  },
+  {
+    slug: 'recognition-team-benefits',
+    name: 'Recognition & Team Benefits',
+    description: 'Employee recognition awards, brand-neutral corporate gift cards, and team milestone packages.',
+    defaultImageUrl: '/src/assets/images/reward_gift_cards_premium_1796230420414.jpg',
+    defaultBenefitType: 'non_monetary_privilege',
+    requiresOwnerApprovalByDefault: false,
+    sortOrder: 8,
+  },
+];
+
+export const OWNER_APPROVAL_REQUIRED_CATEGORIES = new Set<string>([
+  'Financial Incentives',
+  'Time & Flexibility',
+]);
+
 export interface RewardStoreItemRecord {
   id: string;
   organizationId: string;
@@ -1060,6 +1511,13 @@ export interface RewardStoreItemRecord {
   perUserLimit?: number;
   targetAudience: 'all' | 'students' | 'employees' | 'customers';
   allowedStructureIds?: string[];
+  allowedUserIds?: string[];
+  benefitType?: BenefitFundingType;
+  requiresApproval?: boolean;
+  employerApproved?: boolean;
+  employerApprovedById?: string;
+  employerApprovedAt?: string;
+  recordedCostUsd?: number;
   fulfillmentType?: 'live' | 'preview';
   providerType?: RewardProviderType;
   exclusive?: boolean;
@@ -1087,9 +1545,15 @@ export interface RedemptionRecord {
   domain: 'school' | 'work';
   userId: string;
   userName: string;
+  structureId?: string;
+  structureName?: string;
   rewardId: string;
   rewardTitle: string;
   rewardImageUrl: string;
+  category?: string;
+  benefitType?: BenefitFundingType;
+  requiresApproval?: boolean;
+  recordedCostUsd?: number;
   coinCost: number;
   status: RedemptionStatus;
   redemptionCode: string;
@@ -1097,6 +1561,48 @@ export interface RedemptionRecord {
   requestedAt: string;
   resolvedAt?: string;
   resolvedBy?: string;
+}
+
+export interface BenefitsAnalyticsSummary {
+  organizationId: string;
+  totalRedemptions: number;
+  pendingApprovalCount: number;
+  fulfilledCount: number;
+  cancelledOrRejectedCount: number;
+  totalCoinsRedeemed: number;
+  hasRecordedFinancialCosts: boolean;
+  outstandingLiabilitiesUsd: number;
+  fulfilledSpendUsd: number;
+  monthlyCashBudgetUsd: number | null;
+  budgetUtilizationPct: number | null;
+  mostPopularBenefits: Array<{
+    rewardId: string;
+    title: string;
+    category: string;
+    benefitType: BenefitFundingType;
+    claimCount: number;
+    coinsSpent: number;
+    recordedCostUsd: number;
+  }>;
+  departmentParticipation: Array<{
+    structureId: string;
+    structureName: string;
+    claimCount: number;
+    uniqueClaimants: number;
+    coinsSpent: number;
+  }>;
+  engagementTrend: Array<{
+    date: string;
+    claims: number;
+    coinsSpent: number;
+    activeClaimants: number;
+  }>;
+  fundingTypeBreakdown: Array<{
+    benefitType: BenefitFundingType;
+    count: number;
+    coinsSpent: number;
+    recordedCostUsd: number;
+  }>;
 }
 
 export interface CoinLedgerRecord {
@@ -1179,14 +1685,37 @@ export interface PasswordResetRecord {
   used: boolean;
 }
 
+export interface EmailVerificationRecord {
+  id: string;
+  tokenHash: string;
+  userId: string;
+  email: string;
+  createdAt: number;
+  expiresAt: number;
+  used: boolean;
+}
+
+export interface ProcessedWebhookEventRecord {
+  id: string;
+  provider: 'stripe' | 'paddle' | 'tranzila';
+  externalEventId: string;
+  eventType: string;
+  organizationId: string;
+  payloadSha256: string;
+  processedAt: string;
+}
+
 export interface ServerSessionRecord {
   id: string;
   userId: string;
   organizationId: string;
   domain: AppDomain;
   role: AppRole;
+  rememberMe?: boolean;
   createdAt: string;
   expiresAt: string;
+  absoluteExpiresAt?: string;
+  renewedAt?: string;
   lastSeenAt?: string;
   stepUpVerifiedUntil?: string;
   revokedAt?: string;
@@ -1215,15 +1744,22 @@ export interface PlatformPlanConfigRecord {
   tier: SubscriptionPlanTier;
   name: string;
   monthlyPriceUsd: number;
+  annualPriceUsd?: number;
   includedSeats: number;
+  maxTeams?: number | null;
+  allowsAdditionalSeats?: boolean;
   perExtraSeatUsd: number;
+  features?: EntitlementFeatureKey[];
   active: boolean;
   highlights: string[];
+  updatedAt?: string;
+  updatedById?: string;
 }
 
 export interface PlatformSettingsRecord {
   schemaVersion: number;
   rootSuperAdminUserId?: string;
+  officialRootOwnerEmail?: string;
   platformName: string;
   supportEmail: string;
   allowAdditionalSuperAdmins: boolean;
@@ -1235,6 +1771,18 @@ export interface PlatformSettingsRecord {
   trialDefaultPlanTier?: SubscriptionPlanTier;
   trialSeatLimit?: number;
   allowManagerToAdminPromotion?: boolean;
+  defaultLanguage?: 'en' | 'he' | 'ka';
+  globalNotificationBanner?: string;
+  allowSelfServeSignup?: boolean;
+  requireEmailVerification?: boolean;
+  mfaPolicy?: 'optional' | 'recommended' | 'required_for_admins';
+  dataRetentionDays?: number;
+  featureControls?: {
+    freeTrialSignup?: boolean;
+    employeeSelfRewards?: boolean;
+    customBranding?: boolean;
+    apiWebhooks?: boolean;
+  };
   lastMigratedAt?: string;
 }
 
@@ -1254,6 +1802,8 @@ export interface BusinessOnboardingInviteRecord {
   codeEncrypted?: string;
   tokenEncrypted?: string;
   codePreview: string;
+  targetOrganizationId?: string;
+  targetOrganizationName?: string;
   intendedCompanyName?: string;
   intendedEmail?: string;
   planTier?: SubscriptionPlanTier;
@@ -1276,6 +1826,8 @@ export interface BusinessOnboardingInviteSummary {
   codePreview: string;
   code?: string;
   token?: string;
+  targetOrganizationId?: string;
+  targetOrganizationName?: string;
   intendedCompanyName?: string;
   intendedEmail?: string;
   planTier?: SubscriptionPlanTier;
@@ -1532,6 +2084,7 @@ export interface FocusDatabaseSchema {
   tasks: TaskRecord[];
   goals: GoalRecord[];
   storeItems: RewardStoreItemRecord[];
+  rewardCategories?: RewardCategoryRecord[];
   redemptions: RedemptionRecord[];
   ledger: CoinLedgerRecord[];
   challenges: ChallengeRecord[];
@@ -1551,6 +2104,14 @@ export interface FocusDatabaseSchema {
   platformPlans?: PlatformPlanConfigRecord[];
   businessOnboardingInvites?: BusinessOnboardingInviteRecord[];
   orgAccessCodes?: OrgAccessCodeRecord[];
+  emailVerifications?: EmailVerificationRecord[];
+  processedWebhookEvents?: ProcessedWebhookEventRecord[];
+  temporaryEntitlementGrants?: TemporaryEntitlementGrantRecord[];
+  additionalSeatPurchases?: AdditionalSeatPurchaseRecord[];
+  entitlementViolations?: EntitlementViolationRecord[];
+  departmentBudgets?: DepartmentBudgetAllocationRecord[];
+  enterpriseSlaConfigs?: EnterpriseSlaConfigRecord[];
+  approvalWorkflowConfigs?: ApprovalWorkflowConfigRecord[];
 }
 
 

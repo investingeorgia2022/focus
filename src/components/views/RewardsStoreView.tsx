@@ -18,6 +18,7 @@ import { useFocusApp } from '../../context/FocusAppContext';
 import { APP_EXTENDED_COPY } from '../../i18n/appCopy';
 import {
   formatLocaleDate,
+  localizeBenefitType,
   localizeCategory,
   localizeLedgerReason,
   localizeOrganization,
@@ -28,7 +29,7 @@ import {
   localizeStatus,
 } from '../../i18n/entityLocalizer';
 import { useI18n } from '../../i18n/I18nContext';
-import type { RewardStoreItemRecord } from '../../server/types';
+import type { BenefitFundingType, RewardStoreItemRecord } from '../../server/types';
 import type { PlatformSection } from '../../types/navigation';
 import { AnimatedNumber } from '../focus-ui/AnimatedNumber';
 
@@ -96,6 +97,7 @@ export function RewardsStoreView({
 
   const [searchQuery, setSearchQuery] = useState('');
   const [collectionFilter, setCollectionFilter] = useState<CollectionFilter>('all');
+  const [fundingFilter, setFundingFilter] = useState<'all' | BenefitFundingType>('all');
   const [selectedCategory, setSelectedCategory] = useState<string>('ALL');
   const [selectedItem, setSelectedItem] = useState<RewardStoreItemRecord | null>(null);
   const [redeemKey, setRedeemKey] = useState<string>('');
@@ -160,6 +162,11 @@ export function RewardsStoreView({
             return false;
           }
         }
+        if (item.allowedUserIds && item.allowedUserIds.length > 0) {
+          if (!item.allowedUserIds.includes(user.id)) {
+            return false;
+          }
+        }
       }
       return true;
     });
@@ -173,10 +180,26 @@ export function RewardsStoreView({
     return Number.isFinite(parsed) && Date.now() < parsed;
   };
 
+  const isOwnerApprovalPending = (item: RewardStoreItemRecord): boolean => {
+    const requires = Boolean(
+      item.requiresApproval ||
+        item.benefitType === 'employer_funded' ||
+        item.category === 'Financial Incentives' ||
+        item.category === 'Time & Flexibility'
+    );
+    return requires && item.employerApproved !== true;
+  };
+
   const categories = useMemo(() => {
-    const uniq = Array.from(new Set(activeItems.map((i) => i.category)));
-    return ['ALL', ...uniq];
-  }, [activeItems]);
+    const orgCatOrder = (workspace?.rewardCategories ?? [])
+      .filter((c) => c.active)
+      .sort((a, b) => a.sortOrder - b.sortOrder)
+      .map((c) => c.name);
+    const activeSet = new Set(activeItems.map((i) => i.category));
+    const ordered = orgCatOrder.filter((name) => activeSet.has(name));
+    const remaining = Array.from(activeSet).filter((name) => !ordered.includes(name));
+    return ['ALL', ...ordered, ...remaining];
+  }, [activeItems, workspace?.rewardCategories]);
 
   const enrichedItems = useMemo(
     () =>
@@ -184,6 +207,7 @@ export function RewardsStoreView({
         raw,
         localized: localizeRewardItem(raw, locale),
         provider: localizeProviderType(raw.providerType, raw.fulfillmentType, locale),
+        funding: localizeBenefitType(raw.benefitType, locale),
       })),
     [activeItems, locale]
   );
@@ -192,6 +216,10 @@ export function RewardsStoreView({
     const q = searchQuery.trim().toLowerCase();
     return enrichedItems.filter(({ raw, localized, provider }) => {
       if (selectedCategory !== 'ALL' && raw.category !== selectedCategory) return false;
+      if (fundingFilter !== 'all') {
+        const effectiveType: BenefitFundingType = raw.benefitType ?? 'non_monetary_privilege';
+        if (effectiveType !== fundingFilter) return false;
+      }
       if (collectionFilter === 'exclusive' && !raw.exclusive) return false;
       if (collectionFilter === 'org' && provider.isPreview) return false;
       if (collectionFilter === 'preview' && !provider.isPreview) return false;
@@ -215,7 +243,7 @@ export function RewardsStoreView({
       }
       return true;
     });
-  }, [collectionFilter, enrichedItems, searchQuery, selectedCategory]);
+  }, [collectionFilter, enrichedItems, fundingFilter, searchQuery, selectedCategory]);
 
   const recommendedItems = useMemo(() => {
     const balance = user?.coinsBalance ?? 0;
@@ -452,9 +480,47 @@ export function RewardsStoreView({
           })}
         </div>
 
-        <div className="flex items-start gap-2 text-xs text-slate-500 dark:text-[#A3A3A3]">
-          <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#8B6D1B] dark:text-[#FFE26A]" aria-hidden="true" />
-          <span>{ext.store.catalogScopeNote}</span>
+        {/* Funding Type Filter Row */}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(
+              [
+                { id: 'all', label: ext.store.filterAll },
+                {
+                  id: 'employer_funded',
+                  label: localizeBenefitType('employer_funded', locale),
+                },
+                {
+                  id: 'third_party_voucher',
+                  label: localizeBenefitType('third_party_voucher', locale),
+                },
+                {
+                  id: 'non_monetary_privilege',
+                  label: localizeBenefitType('non_monetary_privilege', locale),
+                },
+              ] as const
+            ).map((opt) => {
+              const active = fundingFilter === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setFundingFilter(opt.id)}
+                  className={`min-h-[32px] rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                    active
+                      ? 'border border-[#F5C518]/60 bg-[#D4AF37]/15 text-[#8B6D1B] dark:text-[#FFE26A]'
+                      : 'text-slate-600 hover:text-slate-950 dark:text-[#A3A3A3] dark:hover:text-[#FFFFFF]'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+          <div className="flex items-start gap-2 text-xs text-slate-500 dark:text-[#A3A3A3]">
+            <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#8B6D1B] dark:text-[#FFE26A]" aria-hidden="true" />
+            <span>{ext.store.catalogScopeNote}</span>
+          </div>
         </div>
       </div>
 
@@ -465,12 +531,16 @@ export function RewardsStoreView({
           <p className="mt-2.5 text-sm font-medium text-slate-600 dark:text-[#A3A3A3]">
             {ext.store.emptyCatalog}
           </p>
-          {(searchQuery.trim() !== '' || collectionFilter !== 'all' || selectedCategory !== 'ALL') && (
+          {(searchQuery.trim() !== '' ||
+            collectionFilter !== 'all' ||
+            fundingFilter !== 'all' ||
+            selectedCategory !== 'ALL') && (
             <button
               type="button"
               onClick={() => {
                 setSearchQuery('');
                 setCollectionFilter('all');
+                setFundingFilter('all');
                 setSelectedCategory('ALL');
               }}
               className="mt-4 inline-flex min-h-[38px] items-center justify-center rounded-xl border border-[#E2DED5] bg-[#F7F6F2] px-4 text-xs font-semibold text-slate-700 hover:border-[#F5C518] dark:border-white/[0.1] dark:bg-[#0A0A0A] dark:text-[#FFFFFF]"
@@ -481,16 +551,17 @@ export function RewardsStoreView({
         </div>
       ) : (
         <div className="mt-5 grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3">
-          {filteredItems.map(({ raw, localized, provider }) => {
+          {filteredItems.map(({ raw, localized, provider, funding }) => {
             const affordable = balance >= raw.coinCost;
             const inStock = raw.stock > 0;
             const scheduledFuture = isFutureScheduled(raw);
+            const ownerApprovalPending = isOwnerApprovalPending(raw);
             const usedCount = myRedemptionCountByReward[raw.id] ?? 0;
             const limitReached =
               typeof raw.perUserLimit === 'number' &&
               raw.perUserLimit > 0 &&
               usedCount >= raw.perUserLimit;
-            const canRedeemCard = inStock && !scheduledFuture && !limitReached;
+            const canRedeemCard = inStock && !scheduledFuture && !limitReached && !ownerApprovalPending;
             return (
               <motion.article
                 key={raw.id}
@@ -512,7 +583,7 @@ export function RewardsStoreView({
                     <p className="text-[11px] font-semibold text-[#8B6D1B] dark:text-[#FFE26A]">
                       {localized.category}
                       <span aria-hidden="true"> · </span>
-                      <span className={providerToneClass(provider.tone)}>{provider.badge}</span>
+                      <span className={providerToneClass(provider.tone)}>{funding}</span>
                       {raw.exclusive && (
                         <>
                           <span aria-hidden="true"> · </span>
@@ -537,6 +608,23 @@ export function RewardsStoreView({
                     <p className="mt-1 line-clamp-2 text-xs leading-relaxed text-slate-600 dark:text-[#A3A3A3]">
                       {localized.description}
                     </p>
+                    {localized.redemptionTerms && (
+                      <p className="mt-2 line-clamp-2 text-[11px] leading-snug text-slate-500 dark:text-[#9A9A9A]">
+                        <span className="font-semibold text-slate-700 dark:text-[#D4D4D4]">
+                          {ext.store.termsLabel}:
+                        </span>{' '}
+                        {localized.redemptionTerms}
+                      </p>
+                    )}
+                    {ownerApprovalPending && (
+                      <p className="mt-1.5 text-[11px] font-semibold text-amber-700 dark:text-[#F5C518]">
+                        {locale === 'he'
+                          ? 'ממתין לאישור בעל העסק לפני שניתן יהיה לממש הטבה זו.'
+                          : locale === 'ka'
+                          ? 'ელოდება ბიზნესის მფლობელის დამტკიცებას მოთხოვნამდე.'
+                          : 'Awaiting Business Owner approval before claims open.'}
+                      </p>
+                    )}
                     {scheduledFuture && raw.availableFrom && (
                       <p className="mt-1.5 flex items-center gap-1 text-[11px] font-semibold text-[#8B6D1B] dark:text-[#F2DFA0]">
                         <CalendarClock className="h-3 w-3 shrink-0" aria-hidden="true" />
@@ -585,6 +673,12 @@ export function RewardsStoreView({
                     >
                       {!inStock
                         ? ext.store.outOfStock
+                        : ownerApprovalPending
+                        ? locale === 'he'
+                          ? 'ממתין לאישור בעל העסק'
+                          : locale === 'ka'
+                          ? 'ელოდება მფლობელის დამტკიცებას'
+                          : 'Awaiting Owner Approval'
                         : scheduledFuture && raw.availableFrom
                         ? `${ext.store.scheduledForPrefix} ${formatLocaleDate(raw.availableFrom, locale)}`
                         : limitReached
@@ -658,17 +752,26 @@ export function RewardsStoreView({
                 const localOrd = localizeRedemption(ord, locale);
                 return (
                   <li key={ord.id} className="flex items-center justify-between gap-3 py-2.5">
-                    <div className="min-w-0">
-                      <p className="truncate text-sm font-semibold text-slate-950 dark:text-[#FFFFFF]">
-                        {localOrd.rewardTitle}
-                      </p>
-                      <p className="mt-0.5 text-xs text-slate-500 dark:text-[#A3A3A3]">
-                        <span dir="ltr" className="font-mono">
-                          {ord.redemptionCode}
-                        </span>{' '}
-                        · {localizeStatus(ord.status, locale)} ·{' '}
-                        {formatLocaleDate(ord.requestedAt, locale)}
-                      </p>
+                    <div className="flex min-w-0 items-center gap-3">
+                      <div className="h-11 w-14 shrink-0 overflow-hidden rounded-lg border border-[#E2DED5] bg-[#F7F6F2] dark:border-white/[0.08] dark:bg-[#0A0A0A]">
+                        <RewardProductImage
+                          src={localOrd.rewardImageUrl}
+                          alt={localOrd.rewardTitle}
+                          category={localizeCategory(ord.category ?? 'Gift Cards', locale)}
+                        />
+                      </div>
+                      <div className="min-w-0">
+                        <p className="truncate text-sm font-semibold text-slate-950 dark:text-[#FFFFFF]">
+                          {localOrd.rewardTitle}
+                        </p>
+                        <p className="mt-0.5 text-xs text-slate-500 dark:text-[#A3A3A3]">
+                          <span dir="ltr" className="font-mono">
+                            {ord.redemptionCode}
+                          </span>{' '}
+                          · {localizeStatus(ord.status, locale)} ·{' '}
+                          {formatLocaleDate(ord.requestedAt, locale)}
+                        </p>
+                      </div>
                     </div>
                     <span className="shrink-0 font-mono text-xs font-bold tabular-nums text-slate-700 dark:text-[#A3A3A3]">
                       -{ord.coinCost}
@@ -828,6 +931,7 @@ export function RewardsStoreView({
                       selectedItem.perUserLimit > 0 &&
                       usedSelected >= selectedItem.perUserLimit;
                     const futureItem = isFutureScheduled(selectedItem);
+                    const approvalPending = isOwnerApprovalPending(selectedItem);
                     return (
                       <button
                         type="button"
@@ -836,12 +940,19 @@ export function RewardsStoreView({
                           balance < selectedItem.coinCost ||
                           selectedItem.stock <= 0 ||
                           limitHit ||
-                          futureItem
+                          futureItem ||
+                          approvalPending
                         }
                         onClick={() => void handleConfirmRedeem()}
                         className="btn-gold-luxury min-h-[42px] rounded-xl px-5 text-xs disabled:cursor-not-allowed disabled:opacity-50"
                       >
-                        {futureItem && selectedItem.availableFrom
+                        {approvalPending
+                          ? locale === 'he'
+                            ? 'ממתין לאישור בעל העסק'
+                            : locale === 'ka'
+                            ? 'ელოდება მფლობელის დამტკიცებას'
+                            : 'Awaiting Owner Approval'
+                          : futureItem && selectedItem.availableFrom
                           ? `${ext.store.scheduledForPrefix} ${formatLocaleDate(selectedItem.availableFrom, locale)}`
                           : limitHit
                           ? ext.store.limitReachedBtn
